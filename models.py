@@ -1,4 +1,4 @@
-from sqlalchemy import Integer, String, Float, DateTime, Date, Boolean, Text, JSON, func
+from sqlalchemy import Integer, String, Float, DateTime, Date, Boolean, Text, JSON, UniqueConstraint, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from typing import Optional
 import datetime
@@ -26,18 +26,27 @@ class UserTickerSettings(Base):
 
 class BrokerageAccounts(Base):
     __tablename__ = 'brokerage_accounts'
+    __table_args__ = (
+        UniqueConstraint(
+            'user_id',
+            'broker_name',
+            'account_number',
+            name='uq_brokerage_account_user_broker_num',
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(Integer, nullable=False)  # Foreign key to users.id
     broker_name: Mapped[str] = mapped_column(String(50), nullable=False)  # e.g., Fidelity, E-Trade
-    account_number: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)  # Matches Fidelity's string identifier
+    account_number: Mapped[str] = mapped_column(String(255), nullable=False)  # Matches Fidelity's string identifier
 
 class PortfolioSnapshots(Base):
     __tablename__ = 'portfolio_snapshots'
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     account_id: Mapped[int] = mapped_column(Integer, nullable=False)  # Foreign key to brokerage_accounts.id
-    symbol: Mapped[str] = mapped_column(String(20), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(30), nullable=False)
+    asset_type: Mapped[str] = mapped_column(String(20), nullable=False, default='EQUITY', server_default='EQUITY')
     description: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     total_quantity: Mapped[float] = mapped_column(Float, nullable=False)
     last_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
@@ -47,6 +56,7 @@ class PortfolioSnapshots(Base):
     earnings_date: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     div_ex_date: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     capture_date: Mapped[datetime.date] = mapped_column(Date, nullable=False)
+    snapshot_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     is_approved: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
 class UserTargetWatchlists(Base):

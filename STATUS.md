@@ -17,7 +17,7 @@ The previous iteration of this app was over-engineered. We are doing a "Soft Res
 ## Phase 2: Data Foundations & Uploads
 - [x] **Step 1: Reliable Market Data.** Rip out unreliable cached `yfinance` calls. Implement a strict on-demand fetcher that returns a price and a `timestamp`. Ensure this timestamp is rendered in the UI anywhere a price is shown.
 - [~] **Step 2: Tastytrade API Prep *(Deferred / Out of Scope for MVP)*.** Scaffold the connection utilities for the Tastytrade API to replace `yfinance`.
-- [ ] **Step 3: Fidelity CSV Upload.** Rebuild the upload manager. Logic: Read CSV -> Wipe current holdings for user -> Insert new holdings. 
+- [x] **Step 3: Fidelity CSV Upload.** Rebuild the upload manager. Logic: Read CSV -> Wipe current holdings for user -> Insert new holdings. 
 - [ ] **Step 4: Quant Ratings Upload.** Build a CSV uploader for Seeking Alpha Quant Ratings.
 - [ ] **Step 5: Quant Freshness.** Add logic to globally discard/ignore Quant Ratings where `upload_date` is older than 7 days.
 

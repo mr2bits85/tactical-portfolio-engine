@@ -99,25 +99,50 @@ def get_current_user() -> Optional[Dict[str, Any]]:
         )
         return None
 
-    # Now fetch the user's role from the database
+    # Normalize email for consistent DB lookup
+    email = email.strip().lower()
+
+    # Fetch (or auto-provision) the user's record and role from the database
+    user_id: Optional[int] = None
     role = "user"  # default
     try:
         from database import SessionLocal
-        from models import Users
-        from sqlalchemy import select
-        
+
         session = SessionLocal()
         try:
-            stmt = select(Users).where(Users.email == email)
-            user = session.execute(stmt).scalar_one_or_none()
-            if user:
-                role = user.role
-                logger.debug(f"Retrieved role '{role}' for user '{email}' from database")
-            else:
-                logger.debug(f"User '{email}' not found in database, defaulting to role='user'")
+            user = get_or_create_user_record(session, email)
+            user_id = user.id
+            role = user.role
+            logger.debug(
+                f"Resolved user '{email}' (id={user_id}, role='{role}') from database"
+            )
         finally:
             session.close()
     except Exception as e:
-        logger.warning(f"Failed to fetch user role from database: {e}. Defaulting to 'user'.")
+        logger.warning(
+            f"Failed to fetch/provision user record from database: {e}. Defaulting to role='user'."
+        )
 
-    return {"email": email, "role": role}
+    return {"id": user_id, "email": email, "role": role}
+
+
+def get_or_create_user_record(session, email: str):
+    """
+    Look up a user by normalized email, auto-provisioning a standard 'user' row
+    if they are logging in for the first time (e.g., via Google IAP).
+    """
+    from sqlalchemy import select
+    from models import Users
+
+    clean_email = email.strip().lower()
+    stmt = select(Users).where(Users.email == clean_email)
+    user = session.execute(stmt).scalar_one_or_none()
+    if user is not None:
+        return user
+
+    user = Users(email=clean_email, role="user")
+    session.add(user)
+    session.commit()
+    session.refresh(user)
+    logger.info(f"Auto-provisioned new user '{clean_email}' (id={user.id}, role='user')")
+    return user
