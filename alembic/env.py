@@ -24,15 +24,45 @@ except Exception:  # pragma: no cover – dotenv may be missing in some CI image
 # ----------------------------------------------------------------------
 # 2. Determine the SQLAlchemy URL
 # ----------------------------------------------------------------------
-# The secret / env var that holds the full SQLAlchemy URL.
-# We intentionally do *not* try to rebuild the URL from pieces – the secret
-# already contains the exact string we need (including the ?host=/cloudsql/… part).
-DATABASE_URL = os.getenv("TACTICAL_DATABASE_URL")
+# Prefer TACTICAL_DATABASE_URL (Cloud Run / .env), falling back to
+# .streamlit/secrets.toml for local development with Cloud SQL Auth Proxy.
+def _resolve_database_url() -> str | None:
+    env_url = os.getenv("TACTICAL_DATABASE_URL")
+    if env_url:
+        return env_url
+
+    secrets_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        ".streamlit",
+        "secrets.toml",
+    )
+    if os.path.exists(secrets_path):
+        import tomllib
+        import urllib.parse
+
+        with open(secrets_path, "rb") as f:
+            secrets = tomllib.load(f)
+
+        if secrets.get("DATABASE_URL"):
+            return str(secrets["DATABASE_URL"])
+
+        required_keys = ["DB_USER", "DB_PASSWORD", "DB_HOST", "DB_PORT", "DB_NAME"]
+        if all(key in secrets for key in required_keys):
+            user = secrets["DB_USER"]
+            password = urllib.parse.quote_plus(str(secrets["DB_PASSWORD"]))
+            host = secrets["DB_HOST"]
+            port = secrets["DB_PORT"]
+            name = secrets["DB_NAME"]
+            return f"postgresql://{user}:{password}@{host}:{port}/{name}"
+
+    return None
+
+
+DATABASE_URL = _resolve_database_url()
 
 if not DATABASE_URL:
     sys.stderr.write(
-        "ERROR: Environment variable TACTICAL_DATABASE_URL is not set. "
-        "Set it locally (e.g. in .env) or ensure Cloud Run has injected it from Secret Manager.\n"
+        "ERROR: Could not resolve database URL from TACTICAL_DATABASE_URL or .streamlit/secrets.toml.\n"
     )
     sys.exit(1)
 

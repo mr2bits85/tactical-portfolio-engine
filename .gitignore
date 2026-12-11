@@ -1,8 +1,11 @@
 
 archive_docs/
 
-# Environment variables
+# Environment variables & local secrets/proxy
 .env
+.streamlit/secrets.toml
+cloud-sql-proxy.exe
+run_proxy.bat
 
 # Python
 __pycache__/

@@ -10,13 +10,13 @@ The previous iteration of this app was over-engineered. We are doing a "Soft Res
 ---
 
 ## Phase 1: The Purge & Admin Access
-- [ ] **Step 1: Clean the UI Slate.** Delete all broken UI placeholders on the TQQQ, Core, and Momentum pages. Strip the app down to a basic navigation sidebar.
-- [ ] **Step 2: Fix Admin Access.** Modify the database or the `get_current_user()` logic so the primary developer email is recognized as `role='admin'`. Ensure the Settings page is accessible.
-- [ ] **Step 3: Global Symbol Mapping.** Build a simple UI on the Settings page to add/edit/delete ticker mappings (e.g., `BRK/B` to `BRK-B`). 
+- [x] **Step 1: Clean the UI Slate.** Delete all broken UI placeholders on the TQQQ, Core, and Momentum pages. Strip the app down to a basic navigation sidebar.
+- [x] **Step 2: Fix Admin Access.** Modify the database or the `get_current_user()` logic so the primary developer email is recognized as `role='admin'`. Ensure the Settings page is accessible.
+- [x] **Step 3: Global Symbol Mapping.** Build a simple UI on the Settings page to add/edit/delete ticker mappings (e.g., `BRK/B` to `BRK-B`). 
 
 ## Phase 2: Data Foundations & Uploads
-- [ ] **Step 1: Reliable Market Data.** Rip out unreliable cached `yfinance` calls. Implement a strict on-demand fetcher that returns a price and a `timestamp`. Ensure this timestamp is rendered in the UI anywhere a price is shown.
-- [ ] **Step 2: Tastytrade API Prep (Optional/Pending).** Scaffold the connection utilities for the Tastytrade API to replace `yfinance`.
+- [x] **Step 1: Reliable Market Data.** Rip out unreliable cached `yfinance` calls. Implement a strict on-demand fetcher that returns a price and a `timestamp`. Ensure this timestamp is rendered in the UI anywhere a price is shown.
+- [~] **Step 2: Tastytrade API Prep *(Deferred / Out of Scope for MVP)*.** Scaffold the connection utilities for the Tastytrade API to replace `yfinance`.
 - [ ] **Step 3: Fidelity CSV Upload.** Rebuild the upload manager. Logic: Read CSV -> Wipe current holdings for user -> Insert new holdings. 
 - [ ] **Step 4: Quant Ratings Upload.** Build a CSV uploader for Seeking Alpha Quant Ratings.
 - [ ] **Step 5: Quant Freshness.** Add logic to globally discard/ignore Quant Ratings where `upload_date` is older than 7 days.

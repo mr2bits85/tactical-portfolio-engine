@@ -69,31 +69,34 @@ class GlobalContextService:
         Returns:
             Dictionary of computed indicators.
         """
-        # --- ALIAS INTERCEPT ---
-        # Translate VIX for yfinance, but keep the original string in 'symbol'
-        api_symbol = "^VIX" if symbol == "VIX" else symbol
+        # Resolve via TickerMappings first, falling back to built-in index alias for VIX
+        resolved = self.market_data.resolve_symbol(symbol, broker_name="Yahoo Finance")
+        api_symbol = self.api_aliases.get(symbol, resolved) if resolved == symbol.upper() else resolved
 
-        # Fetch current price using the api_symbol
-        price = self.market_data.get_current_price(api_symbol)
-        if price is None:
-            raise ValueError(f"Could not fetch price for {symbol} (using API symbol: {api_symbol})")
+        # Fetch fresh live quote on demand
+        quote = self.market_data.get_quote(api_symbol, force_refresh=True)
+        if not quote.is_available or quote.price is None:
+            raise ValueError(
+                f"Could not fetch live price for {symbol} (provider symbol: {api_symbol}): {quote.error}"
+            )
 
-        # Calculate price change using live price and previous close from historical data
-        # Ensure we use api_symbol here as well
-        hist_data = self.market_data.get_historical_data(api_symbol, period="2d", interval="1d")
-        price_change = None
-        if hist_data is not None and not hist_data.empty and len(hist_data) >= 2:
-            close_series = hist_data['Close']
-            # Use the second-to-last close as the previous close
-            previous_close = close_series.iloc[-2]
-            if previous_close != 0:  # Avoid division by zero
-                # Explicitly cast to float to prevent numpy type errors
-                price_change = float(((price - previous_close) / previous_close) * 100)
+        price = quote.price
+        price_change = quote.daily_change_pct
 
-        # Compute additional indicators
-        # (Explicitly casting price to float as well, just to be safe)
-        indicators = {"price": float(price) if price is not None else None,
-                      "price_change": price_change}
+        # Fallback to 5d daily history if previous_close was not returned in quote
+        if price_change is None:
+            hist_result = self.market_data.get_historical_data(api_symbol, period="5d", interval="1d")
+            if hist_result.is_available and hist_result.data is not None and len(hist_result.data) >= 2:
+                close_series = hist_result.data["Close"].dropna()
+                if len(close_series) >= 2:
+                    previous_close = float(close_series.iloc[-2])
+                    if previous_close > 0:
+                        price_change = float(((price - previous_close) / previous_close) * 100.0)
+
+        indicators = {
+            "price": float(price),
+            "price_change": price_change,
+        }
 
         # Store each indicator in the market_regime table
         stored_indicators = {}

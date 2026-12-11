@@ -18,6 +18,12 @@ from auth import get_current_user
 from csv_parser import FidelityPortfolioParser
 from models import BrokerageAccounts, PortfolioSnapshots
 from database import SessionLocal
+from market_data_service import DEFAULT_MAX_AGE_MINUTES, MarketDataService
+from ui_components import (
+    format_fetched_cell,
+    format_market_value_cell,
+    format_price_cell,
+)
 
 # ==========================================
 # Helper Functions & State Override Service
@@ -130,52 +136,109 @@ try:
     # Tab 1: Current Holdings
     # ------------------------------------------
     with tab1:
-        st.subheader("Current Holdings")
-        st.info("Displaying active snapshot holdings across accounts.")
+        hdr_col, btn_col = st.columns([4, 1])
+        with hdr_col:
+            st.subheader("Current Holdings")
+            st.caption(
+                f"Holdings & cost basis come from your Fidelity CSV upload. "
+                f"Live prices expire after {DEFAULT_MAX_AGE_MINUTES} minutes and fail closed if unavailable. "
+                "All timestamps shown in Eastern Time (ET)."
+            )
+        with btn_col:
+            st.write("")
+            force_refresh_holdings = st.button(
+                "🔄 Refresh Live Prices",
+                type="primary",
+                use_container_width=True,
+                key="portfolio_refresh_prices",
+            )
 
-        # Execute a JOIN to retrieve the account number alongside the snapshot data
+        # Retrieve authoritative holdings & cost basis (never CSV snapshot price/value)
         stmt = (
             select(
                 BrokerageAccounts.account_number,
                 PortfolioSnapshots.symbol,
                 PortfolioSnapshots.description,
                 PortfolioSnapshots.total_quantity,
-                PortfolioSnapshots.last_price,
                 PortfolioSnapshots.avg_cost,
-                PortfolioSnapshots.value
+                PortfolioSnapshots.capture_date,
             )
             .join(PortfolioSnapshots, BrokerageAccounts.id == PortfolioSnapshots.account_id)
         )
 
         holdings_records = session.execute(stmt).fetchall()
 
-        # Render the dataframe if data exists, otherwise show a prompt to upload
         if holdings_records:
-            df = pd.DataFrame(holdings_records)
+            unique_symbols = list(
+                dict.fromkeys(
+                    (row.symbol or "").strip().upper()
+                    for row in holdings_records
+                    if row.symbol and row.symbol.strip()
+                )
+            )
 
-            # Rename columns for a clean UI presentation
-            df.columns = [
-                "Account",
-                "Symbol",
-                "Description",
-                "Quantity",
-                "Last Price",
-                "Avg Cost",
-                "Market Value"
-            ]
+            market_service = MarketDataService(session)
+            spinner_msg = (
+                f"Pulling fresh live prices for {len(unique_symbols)} symbol(s)..."
+                if force_refresh_holdings
+                else f"Loading fresh live prices for {len(unique_symbols)} symbol(s)..."
+            )
+            with st.spinner(spinner_msg):
+                live_quotes = market_service.get_quotes(
+                    unique_symbols,
+                    broker_name="Fidelity",
+                    force_refresh=force_refresh_holdings,
+                    auto_fetch_missing=True,
+                )
 
-            # Format currency columns for better readability
-            format_mapping = {
-                "Last Price": "${:,.2f}",
-                "Avg Cost": "${:,.2f}",
-                "Market Value": "${:,.2f}"
-            }
-            for col, format_str in format_mapping.items():
-                if col in df.columns:
-                    # Convert to numeric first to avoid formatting errors on strings
-                    df[col] = pd.to_numeric(df[col], errors='coerce')
-                    df[col] = df[col].apply(lambda x: format_str.format(x) if pd.notnull(x) else x)
+            rows_for_ui = []
+            failed_symbols = []
+            verified_count = 0
 
+            for row in holdings_records:
+                sym_key = (row.symbol or "").strip().upper()
+                quote = live_quotes.get(sym_key)
+                if quote is not None and quote.is_available:
+                    verified_count += 1
+                elif sym_key and sym_key not in failed_symbols:
+                    failed_symbols.append(sym_key)
+
+                avg_cost_str = (
+                    f"${float(row.avg_cost):,.2f}"
+                    if row.avg_cost is not None and pd.notnull(row.avg_cost)
+                    else "—"
+                )
+
+                rows_for_ui.append(
+                    {
+                        "Account": row.account_number,
+                        "Symbol": sym_key,
+                        "Description": row.description or "",
+                        "Quantity": row.total_quantity,
+                        "Avg Cost": avg_cost_str,
+                        "Live Price": format_price_cell(quote),
+                        "Market Value": format_market_value_cell(row.total_quantity, quote),
+                        "Last Fetched (ET)": format_fetched_cell(quote),
+                    }
+                )
+
+            latest_capture = max(
+                (row.capture_date for row in holdings_records if row.capture_date is not None),
+                default=None,
+            )
+            capture_label = f" | Holdings Snapshot Date: {latest_capture}" if latest_capture else ""
+            st.info(
+                f"Live Prices Verified: **{verified_count} / {len(holdings_records)}** positions{capture_label}"
+            )
+
+            if failed_symbols:
+                st.warning(
+                    f"⚠️ Live prices unavailable for: **{', '.join(failed_symbols)}**. "
+                    "Prices and market values are hidden (fail-closed). "
+                    "Check **Settings → Symbol Mappings** if a broker symbol needs translation, then click Refresh."
+                )
+
+            df = pd.DataFrame(rows_for_ui)
             st.dataframe(df, use_container_width=True, hide_index=True)
         else:
             st.warning("No active holdings found. Please use the 'Upload Holdings' tab to process a CSV export.")
