@@ -18,8 +18,8 @@ The previous iteration of this app was over-engineered. We are doing a "Soft Res
 - [x] **Step 1: Reliable Market Data.** Rip out unreliable cached `yfinance` calls. Implement a strict on-demand fetcher that returns a price and a `timestamp`. Ensure this timestamp is rendered in the UI anywhere a price is shown.
 - [~] **Step 2: Tastytrade API Prep *(Deferred / Out of Scope for MVP)*.** Scaffold the connection utilities for the Tastytrade API to replace `yfinance`.
 - [x] **Step 3: Fidelity CSV Upload.** Rebuild the upload manager. Logic: Read CSV -> Wipe current holdings for user -> Insert new holdings. 
-- [ ] **Step 4: Quant Ratings Upload.** Build a CSV uploader for Seeking Alpha Quant Ratings.
-- [ ] **Step 5: Quant Freshness.** Add logic to globally discard/ignore Quant Ratings where `upload_date` is older than 7 days.
+- [x] **Step 4: Quant Ratings Upload.** Build a unified uploader (`pages/2_Uploads.py`) for Seeking Alpha Quant Ratings (`.xlsx` Stocks, ETFs, and Watchlists) with chunked upsert-only persistence.
+- [x] **Step 5: Quant Freshness.** Add configurable 7-day fail-closed logic (`QUANT_RATING_MAX_AGE_DAYS = 7`) to globally discard/ignore expired Quant Ratings across UI and calculations.
 
 ## Phase 3: TQQQ Manager (MVP)
 - [ ] **Step 1: Indicators.** Calculate current price, 45-day EMA, 235-day EMA, and ADX (using a strict threshold of 25 to confirm trends).

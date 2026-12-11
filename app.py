@@ -12,14 +12,19 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from auth import get_current_user
 from database import SessionLocal
 from market_data_service import DEFAULT_MAX_AGE_MINUTES, MarketDataService
-from ui_components import render_price_metric
+from quant_ratings_service import QUANT_RATING_MAX_AGE_DAYS, QuantRatingsService
+from ui_components import (
+    render_price_metric,
+    render_quant_rating_breakdown,
+    render_sidebar,
+)
 
 # Page configuration
 st.set_page_config(
     page_title="Tactical Portfolio Engine",
     page_icon="📊",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
 
 
@@ -33,31 +38,13 @@ def load_css():
 
 load_css()
 
-# Get current user
+# Get current user & render shared sidebar navigation
 current_user = get_current_user()
+render_sidebar(current_user)
 
 # Header
 st.title("🎯 Tactical Portfolio Engine")
 st.subheader("Signal vs Noise Dashboard")
-
-# Sidebar navigation
-with st.sidebar:
-    st.title("Navigation")
-    if current_user:
-        email = current_user.get("email", "Unknown") if isinstance(current_user, dict) else str(current_user)
-        st.success(f"Logged in as: {email}")
-        if isinstance(current_user, dict) and current_user.get("role") == "admin":
-            st.success("🔑 Admin")
-    else:
-        st.warning("Running in development mode")
-
-    st.markdown("---")
-    st.page_link("app.py", label="📊 Dashboard", icon="🏠")
-    st.page_link("pages/1_Portfolio.py", label="📈 Portfolio", icon="📁")
-    st.page_link("pages/3_TQQQ_Manager.py", label="📊 TQQQ Manager", icon="📈")
-    st.page_link("pages/4_Discovery.py", label="🔍 Discovery", icon="🔎")
-    st.page_link("pages/5_Settings.py", label="⚙️ Settings", icon="⚙️")
-    st.page_link("pages/_2_Resolution_Center.py", label="🔧 Resolution Center", icon="🔧")
 
 # ==========================================
 # On-Demand Market Data Check (Phase 2, Step 1)
@@ -83,6 +70,7 @@ with btn_col:
 session = SessionLocal()
 try:
     market_service = MarketDataService(session)
+    quant_service = QuantRatingsService(session)
 
     spinner_msg = (
         "Pulling fresh live anchor prices from Yahoo Finance..."
@@ -102,16 +90,19 @@ try:
         with col:
             render_price_metric(sym, anchor_quotes.get(sym))
 
-    # Quick On-Demand Symbol Lookup (verifies TickerMappings & fail-closed behavior)
+    # Quick On-Demand Symbol Lookup (verifies Live Price + Full Seeking Alpha Ratings Breakdown)
     st.markdown("---")
-    st.subheader("🔎 On-Demand Symbol Price Check")
-    st.caption("Test any ticker or broker symbol mapping (e.g., Fidelity `BRK/B` → `BRK-B`).")
+    st.subheader("🔎 On-Demand Symbol Price & Ratings Check")
+    st.caption(
+        f"Test any ticker or broker symbol mapping (e.g., Fidelity `BRK/B` → `BRK-B` / `BRK.B`). "
+        f"Displays live price + Seeking Alpha ratings (fail-closed after {QUANT_RATING_MAX_AGE_DAYS} days)."
+    )
 
     lookup_col1, lookup_col2, lookup_col3 = st.columns([2, 2, 1])
     with lookup_col1:
         lookup_symbol = st.text_input(
             "Symbol",
-            placeholder="e.g., AAPL, BRK/B, ^VIX",
+            placeholder="e.g., AMD, SPY, BRK/B",
             key="dashboard_lookup_symbol",
         )
     with lookup_col2:
@@ -135,16 +126,24 @@ try:
         if not cleaned:
             st.warning("Enter a ticker symbol to fetch.")
         else:
-            with st.spinner(f"Fetching live quote for {cleaned}..."):
+            with st.spinner(f"Fetching live quote and Seeking Alpha ratings for {cleaned}..."):
                 st.session_state["dashboard_last_lookup"] = market_service.get_quote(
                     cleaned,
                     broker_name=lookup_broker,
                     force_refresh=True,
                 )
+                st.session_state["dashboard_last_lookup_broker"] = lookup_broker
 
     last_lookup = st.session_state.get("dashboard_last_lookup")
     if last_lookup is not None:
         render_price_metric(f"Live Quote: {last_lookup.raw_symbol}", last_lookup)
+        st.markdown("#### ⭐ Seeking Alpha Ratings Breakdown")
+        last_broker = st.session_state.get("dashboard_last_lookup_broker", "Yahoo Finance")
+        rating_res = quant_service.get_rating(
+            last_lookup.raw_symbol,
+            broker_name=last_broker,
+        )
+        render_quant_rating_breakdown(rating_res)
 except Exception as exc:
     st.error(f"Error loading live market data: {exc}")
 finally:

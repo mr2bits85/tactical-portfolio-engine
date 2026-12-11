@@ -128,9 +128,19 @@ class OptionInstruments(Base):
 
 class TickerQuantRatings(Base):
     __tablename__ = 'ticker_quant_ratings'
+    __table_args__ = (
+        UniqueConstraint('symbol', name='uq_ticker_quant_ratings_symbol'),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     symbol: Mapped[str] = mapped_column(String(20), nullable=False)
+    asset_class: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)  # 'STOCK', 'ETF', or None
+    name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    quant_rating: Mapped[float] = mapped_column(Float, nullable=False)
+    sa_analyst_rating: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    wall_street_rating: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    quant_ranking: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    uploaded_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     metrics: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     updated_at: Mapped[datetime.datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
