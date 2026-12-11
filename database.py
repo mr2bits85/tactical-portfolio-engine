@@ -21,34 +21,45 @@ except ImportError:
     _streamlit_available = False
     st = None  # type: ignore
 
+def _safe_st_secret(key: str):
+    """Safely read a key from st.secrets without crashing when secrets.toml is absent (e.g., Cloud Run)."""
+    if not _streamlit_available or not hasattr(st, "secrets"):
+        return None
+    try:
+        return st.secrets.get(key)
+    except Exception:
+        return None
+
+
 def get_database_url():
     # 1. Try Secret Manager
     try:
         url = get_secret("TACTICAL_DATABASE_URL")
-        if url: return url
+        if url:
+            return url
     except Exception:
         pass
 
     # 2. Try Environment variables / .env
     load_dotenv()
     url = os.getenv("TACTICAL_DATABASE_URL")
-    if url: return url
+    if url:
+        return url
 
-    # 3. Try Streamlit secrets (for local development and Cloud Run)
-    if _streamlit_available and hasattr(st, 'secrets'):
-        # First check for complete DATABASE_URL
-        if "DATABASE_URL" in st.secrets:
-            return st.secrets["DATABASE_URL"]
-        
-        # Then check for individual components
-        required_keys = ["DB_USER", "DB_PASSWORD", "DB_HOST", "DB_PORT", "DB_NAME"]
-        if all(key in st.secrets for key in required_keys):
-            user = st.secrets["DB_USER"]
-            password = urllib.parse.quote_plus(st.secrets["DB_PASSWORD"])
-            host = st.secrets["DB_HOST"]
-            port = st.secrets["DB_PORT"]
-            name = st.secrets["DB_NAME"]
-            return f"postgresql://{user}:{password}@{host}:{port}/{name}"
+    # 3. Try Streamlit secrets (for local development with .streamlit/secrets.toml)
+    db_url_secret = _safe_st_secret("DATABASE_URL")
+    if db_url_secret:
+        return db_url_secret
+
+    required_keys = ["DB_USER", "DB_PASSWORD", "DB_HOST", "DB_PORT", "DB_NAME"]
+    secret_parts = {key: _safe_st_secret(key) for key in required_keys}
+    if all(secret_parts.values()):
+        user = secret_parts["DB_USER"]
+        password = urllib.parse.quote_plus(str(secret_parts["DB_PASSWORD"]))
+        host = secret_parts["DB_HOST"]
+        port = secret_parts["DB_PORT"]
+        name = secret_parts["DB_NAME"]
+        return f"postgresql://{user}:{password}@{host}:{port}/{name}"
 
     # 4. Fallback to local development proxy
     print("⚠️ Using hardcoded local development database URL")
@@ -61,13 +72,15 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 def ensure_admin_user():
     """
     Ensure the admin user exists with role='admin'.
-    Reads admin email from st.secrets (ADMIN_EMAIL or DEV_USER_EMAIL fallback).
+    Reads admin email from environment variables (Cloud Run) or st.secrets (local dev).
     Call this during app startup.
     """
-    if not _streamlit_available or not hasattr(st, 'secrets'):
-        return
-    
-    admin_email = st.secrets.get("ADMIN_EMAIL") or st.secrets.get("DEV_USER_EMAIL")
+    admin_email = (
+        os.getenv("ADMIN_EMAIL")
+        or os.getenv("DEV_USER_EMAIL")
+        or _safe_st_secret("ADMIN_EMAIL")
+        or _safe_st_secret("DEV_USER_EMAIL")
+    )
     if not admin_email:
         return
     

@@ -66,7 +66,10 @@ def get_current_user() -> Optional[Dict[str, Any]]:
 
     # Fallback to Streamlit secrets (for local development via .streamlit/secrets.toml)
     if not email and _streamlit_available and hasattr(st, 'secrets'):
-        dev_user_email = st.secrets.get("DEV_USER_EMAIL")
+        try:
+            dev_user_email = st.secrets.get("DEV_USER_EMAIL")
+        except Exception:
+            dev_user_email = None
         if dev_user_email:
             dev_user_email = dev_user_email.strip()
             if dev_user_email:
