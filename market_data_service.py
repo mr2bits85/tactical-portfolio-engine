@@ -470,6 +470,150 @@ class MarketDataService:
             error=last_error or f"Failed to fetch historical data for {prov_sym}",
         )
 
+    def get_historical_data_batch(
+        self,
+        symbols: Iterable[str],
+        period: str = "2y",
+        interval: str = "1d",
+        broker_name: Optional[str] = None,
+    ) -> Dict[str, HistoricalDataResult]:
+        """
+        Batch-fetch historical OHLCV DataFrames for multiple symbols via a single
+        `yf.download` call with per-symbol fallback for any missed ticker.
+
+        Returns `{UPPER_RAW_SYMBOL: HistoricalDataResult}` with strict fail-closed
+        handling for any symbol that fails to load.
+        """
+        raw_list = list(
+            dict.fromkeys(
+                (s or "").strip().upper() for s in symbols if s and str(s).strip()
+            )
+        )
+        if not raw_list:
+            return {}
+
+        now_utc = datetime.now(timezone.utc)
+        resolved_map = self.resolve_symbols(raw_list, broker_name=broker_name)
+
+        if not _yfinance_available:
+            return {
+                raw: HistoricalDataResult(
+                    raw_symbol=raw,
+                    provider_symbol=resolved_map.get(raw, raw),
+                    data=None,
+                    fetched_at=now_utc,
+                    error="yfinance library is not installed",
+                )
+                for raw in raw_list
+            }
+
+        unique_prov = list(dict.fromkeys(resolved_map[r] for r in raw_list))
+
+        if len(unique_prov) == 1:
+            single_raw = raw_list[0]
+            single_res = self.get_historical_data(
+                single_raw,
+                period=period,
+                interval=interval,
+                broker_name=broker_name,
+            )
+            return {
+                raw: HistoricalDataResult(
+                    raw_symbol=raw,
+                    provider_symbol=single_res.provider_symbol,
+                    data=single_res.data.copy() if single_res.data is not None else None,
+                    fetched_at=single_res.fetched_at,
+                    error=single_res.error,
+                )
+                for raw in raw_list
+            }
+
+        batch_df = None
+        for attempt in range(self.max_retries):
+            try:
+                batch_df = yf.download(
+                    tickers=unique_prov,
+                    period=period,
+                    interval=interval,
+                    group_by="ticker",
+                    auto_adjust=True,
+                    progress=False,
+                    threads=True,
+                )
+                break
+            except Exception as exc:
+                logger.warning(f"Batch historical yf.download attempt {attempt + 1} failed: {exc}")
+                if attempt < self.max_retries - 1:
+                    time.sleep(self.retry_delay_seconds)
+
+        batch_ts = datetime.now(timezone.utc)
+        by_prov: Dict[str, HistoricalDataResult] = {}
+        missing_prov: List[str] = []
+
+        if batch_df is not None and not batch_df.empty:
+            for prov in unique_prov:
+                sub_df = self._extract_ohlcv_from_batch_df(batch_df, prov)
+                if sub_df is not None and not sub_df.empty:
+                    by_prov[prov] = HistoricalDataResult(
+                        raw_symbol=prov,
+                        provider_symbol=prov,
+                        data=sub_df,
+                        fetched_at=batch_ts,
+                        error=None,
+                    )
+                else:
+                    missing_prov.append(prov)
+        else:
+            missing_prov = list(unique_prov)
+
+        for prov in missing_prov:
+            by_prov[prov] = self.get_historical_data(
+                prov,
+                period=period,
+                interval=interval,
+                broker_name=YAHOO_FINANCE_BROKER,
+            )
+
+        results: Dict[str, HistoricalDataResult] = {}
+        for raw in raw_list:
+            prov = resolved_map[raw]
+            prov_res = by_prov[prov]
+            results[raw] = HistoricalDataResult(
+                raw_symbol=raw,
+                provider_symbol=prov,
+                data=prov_res.data.copy() if prov_res.data is not None else None,
+                fetched_at=prov_res.fetched_at,
+                error=prov_res.error,
+            )
+        return results
+
+    @staticmethod
+    def _extract_ohlcv_from_batch_df(
+        batch_df: pd.DataFrame, symbol: str
+    ) -> Optional[pd.DataFrame]:
+        """Extract a clean single-symbol OHLCV DataFrame from a batched yf.download result."""
+        try:
+            if isinstance(batch_df.columns, pd.MultiIndex):
+                top_level = batch_df.columns.get_level_values(0)
+                second_level = batch_df.columns.get_level_values(1)
+                if symbol in top_level:
+                    sub = batch_df[symbol].copy()
+                elif symbol in second_level:
+                    sub = batch_df.xs(symbol, axis=1, level=1).copy()
+                else:
+                    return None
+            else:
+                sub = batch_df.copy()
+
+            if sub is None or sub.empty:
+                return None
+            if not {"High", "Low", "Close"}.issubset(set(sub.columns)):
+                return None
+            sub = sub.dropna(subset=["High", "Low", "Close"], how="any")
+            return sub if not sub.empty else None
+        except Exception:
+            return None
+
     def get_ticker_info(
         self,
         symbol: str,

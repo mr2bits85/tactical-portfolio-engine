@@ -16,11 +16,18 @@ class Users(Base):
 
 class UserTickerSettings(Base):
     __tablename__ = 'user_ticker_settings'
+    __table_args__ = (
+        UniqueConstraint(
+            'user_id',
+            'symbol',
+            name='uq_user_ticker_settings_user_symbol',
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(Integer, nullable=False)  # Foreign key to users.id
     symbol: Mapped[str] = mapped_column(String(20), nullable=False)
-    category: Mapped[str] = mapped_column(String(50), nullable=False)  # e.g., Core, Income, Growth, Momentum
+    category: Mapped[str] = mapped_column(String(50), nullable=False)  # Core, Momentum, etc.
     custom_stop_loss: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
@@ -75,9 +82,14 @@ class RecommendationActions(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(Integer, nullable=False)  # Foreign key to users.id
     symbol: Mapped[str] = mapped_column(String(20), nullable=False)
-    action_type: Mapped[str] = mapped_column(String(50), nullable=False)  # e.g., BUY, SELL, HOLD
+    bucket: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)  # Core, Momentum
+    action_type: Mapped[str] = mapped_column(String(50), nullable=False)  # REVIEWED, ORDER_PLACED, etc.
+    rule_name: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     recommended_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     custom_action_details: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    acknowledged_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default='true')
     timestamp: Mapped[datetime.datetime] = mapped_column(DateTime, server_default=func.now())
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 

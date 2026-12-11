@@ -443,6 +443,310 @@ h1, h2, h3 {
     font-weight: 600;
 }
 
+/* Portfolio Action Cards (Phase 4 Core & Momentum) */
+.action-card {
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-left: 4px solid #3b82f6;
+    border-radius: 0.625rem;
+    padding: 1.1rem 1.25rem;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+    margin-bottom: 0.45rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+}
+
+.action-card.priority-urgent {
+    border-left-color: #dc2626;
+}
+
+.action-card.priority-opportunity {
+    border-left-color: #16a34a;
+}
+
+.action-card.priority-on-track {
+    border-left-color: #3b82f6;
+}
+
+.action-card-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-wrap: wrap;
+    border-bottom: 1px solid #f1f5f9;
+    padding-bottom: 0.65rem;
+}
+
+.action-card-ident {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    min-width: 0;
+    flex: 1 1 260px;
+}
+
+.action-card-title-row {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+}
+
+.action-card-symbol {
+    font-size: 1.25rem;
+    font-weight: 700;
+    color: #0f172a;
+}
+
+.action-card-desc {
+    font-size: 0.82rem;
+    color: #64748b;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 520px;
+}
+
+.action-badge {
+    font-size: 0.76rem;
+    font-weight: 600;
+    padding: 0.18rem 0.55rem;
+    border-radius: 9999px;
+    white-space: nowrap;
+}
+
+.action-badge.urgent {
+    background-color: #fee2e2;
+    color: #991b1b;
+}
+
+.action-badge.opportunity {
+    background-color: #dcfce7;
+    color: #166534;
+}
+
+.action-badge.on-track {
+    background-color: #dbeafe;
+    color: #1e40af;
+}
+
+.action-badge.changed {
+    background-color: #fef3c7;
+    color: #92400e;
+    border: 1px solid #fcd34d;
+}
+
+.action-badge.quant {
+    background-color: #f1f5f9;
+    color: #64748b;
+    border: 1px solid #e2e8f0;
+}
+
+.action-badge.quant-buy {
+    background-color: #dcfce7;
+    color: #166534;
+    border: 1px solid #bbf7d0;
+}
+
+.action-badge.quant-hold {
+    background-color: #fef9c3;
+    color: #854d0e;
+    border: 1px solid #fde047;
+}
+
+.action-badge.quant-sell {
+    background-color: #fee2e2;
+    color: #991b1b;
+    border: 1px solid #fecaca;
+}
+
+/* Unassigned Bucket Inbox Card (Phase 4B Polish) */
+.inbox-card-header {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+    margin-bottom: 0.45rem;
+}
+
+.inbox-card-symbol {
+    font-size: 1.1rem;
+    font-weight: 700;
+    color: #0f172a;
+}
+
+.inbox-card-name {
+    font-size: 0.8rem;
+    color: #64748b;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* Highlighted Broker Order Callout inside Momentum Action Cards */
+.order-callout-banner {
+    background-color: #eff6ff;
+    border: 1px solid #bfdbfe;
+    border-radius: 0.45rem;
+    padding: 0.5rem 0.75rem;
+    font-size: 0.86rem;
+    color: #1e3a8a;
+}
+
+.order-callout-banner.urgent-order {
+    background-color: #fef2f2;
+    border-color: #fecaca;
+    color: #991b1b;
+}
+
+.action-card-price-box {
+    display: flex;
+    align-items: baseline;
+    gap: 0.6rem;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+}
+
+.action-card-price {
+    font-size: 1.3rem;
+    font-weight: 700;
+    color: #0f172a;
+    font-variant-numeric: tabular-nums;
+}
+
+.action-card-delta-pos {
+    font-size: 0.88rem;
+    font-weight: 600;
+    color: #166534;
+}
+
+.action-card-delta-neg {
+    font-size: 0.88rem;
+    font-weight: 600;
+    color: #991b1b;
+}
+
+.action-card-ts {
+    font-size: 0.75rem;
+    color: #64748b;
+    width: 100%;
+    text-align: right;
+}
+
+.action-meta-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem 1.1rem;
+    font-size: 0.82rem;
+    color: #334155;
+    background-color: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 0.45rem;
+    padding: 0.5rem 0.75rem;
+}
+
+.action-meta-item strong {
+    color: #0f172a;
+    font-variant-numeric: tabular-nums;
+}
+
+.action-meta-muted {
+    color: #64748b;
+}
+
+.zone-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0.55rem;
+}
+
+.zone-box {
+    background-color: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 0.45rem;
+    padding: 0.5rem 0.7rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+}
+
+.zone-box.zone-current {
+    background-color: #eff6ff;
+    border-color: #bfdbfe;
+}
+
+.zone-box.zone-buy {
+    background-color: #f0fdf4;
+    border-color: #bbf7d0;
+}
+
+.zone-box.zone-floor {
+    background-color: #fef2f2;
+    border-color: #fecaca;
+}
+
+.zone-box-label {
+    font-size: 0.73rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+    color: #64748b;
+}
+
+.zone-box-value {
+    font-size: 0.98rem;
+    font-weight: 700;
+    color: #0f172a;
+    font-variant-numeric: tabular-nums;
+}
+
+.zone-box-sub {
+    font-size: 0.73rem;
+    color: #64748b;
+}
+
+.action-plan-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.65rem;
+}
+
+.action-plan-box {
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 0.45rem;
+    padding: 0.65rem 0.8rem;
+    font-size: 0.85rem;
+    color: #1e293b;
+    line-height: 1.45;
+}
+
+.action-plan-title {
+    font-size: 0.76rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+    color: #475569;
+    margin-bottom: 0.25rem;
+}
+
+.action-change-banner {
+    background-color: #fffbeb;
+    border: 1px solid #fcd34d;
+    border-radius: 0.4rem;
+    padding: 0.4rem 0.7rem;
+    font-size: 0.8rem;
+    color: #92400e;
+}
+
+@media (max-width: 900px) {
+    .zone-strip,
+    .action-plan-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
 /* Responsive Design */
 @media (max-width: 768px) {
     .stApp {

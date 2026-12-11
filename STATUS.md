@@ -27,10 +27,10 @@ The previous iteration of this app was over-engineered. We are doing a "Soft Res
 - [x] **Step 3: Action Logic.** Display explicit 3-tier Exposure State (Bullish 100%, Cautiously Optimistic 50%, Bearish 0%) and independent ADX > 25 Buy Gate (bypassed for Bearish protective exits).
 
 ## Phase 4: Core vs. Momentum
-- [ ] **Step 1: Portfolio Segmentation.** Update the UI to parse the uploaded portfolio into two distinct buckets: "Core" and "Momentum".
-- [ ] **Step 2: Core View.** Build the Core dashboard. Show price, daily performance, and Quant Rating (if < 7 days old). Add placeholders for future Health Score/Earnings integrations.
-- [ ] **Step 3: Momentum View.** Build the Momentum dashboard. Integrate legacy `logic_rules.py` to calculate trailing stops and automated triggers.
-- [ ] **Step 4: Trigger Tracking.** Add a UI checkbox next to Momentum recommendations allowing the user to mark "Order placed at broker."
+- [x] **Step 1: Portfolio Segmentation.** Update the UI (`pages/1_Portfolio.py`) to assign and segment holdings into "Core" (long leash) vs. "Momentum" (shorter leash), persisted per user in `user_ticker_settings`.
+- [x] **Step 2: Core View.** Build the card-based Core dashboard showing live price (ET), daily performance, Quant Rating (< 7 days old), Buy/Trim/Review zones, CSV Earnings Date, Health Score placeholder, and persistent Review/Hide tracking.
+- [x] **Step 3: Momentum View.** Build the card-based Momentum dashboard (`pages/1_Portfolio.py`) with ATR-floored scaled trailing stops, MACD exhaustion, Falling Knife filter, and present-tense downside plans.
+- [x] **Step 4: Trigger Tracking.** Add a persistent "Order placed at broker" checkbox on Momentum cards (`recommendation_actions`) with automatic resurfacing when rules change, stops shift ≥ 2%, or 7 days elapse.
 
 ## Phase 5: Options Strategy Engine (Future Vision)
 - [ ] *Pending MVP Completion.* Will include grouping by underlying, unassigned leg alerts, strategy assignment (Wheel, Spreads, Butterflies), Profit/Loss charts using live Bid/Ask, and "Gatekeeper" logic (Moneyness, IVR > 60) for alternative pivot recommendations.
