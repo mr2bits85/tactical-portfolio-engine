@@ -311,6 +311,138 @@ h1, h2, h3 {
     background-color: #3b82f6;
 }
 
+/* Triggers & Alerts Cards (Phase 3 TQQQ Manager) */
+.trigger-card {
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 0.625rem;
+    padding: 1.1rem 1.25rem;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+}
+
+.trigger-card-header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.5rem;
+    border-bottom: 1px solid #f1f5f9;
+    padding-bottom: 0.55rem;
+}
+
+.trigger-card-title {
+    font-size: 1.15rem;
+    font-weight: 700;
+    color: #0f172a;
+    margin: 0;
+}
+
+.trigger-card-badge {
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: #475569;
+    background-color: #f1f5f9;
+    padding: 0.15rem 0.5rem;
+    border-radius: 9999px;
+    white-space: nowrap;
+}
+
+.trigger-card-sub {
+    font-size: 0.82rem;
+    color: #64748b;
+    min-height: 1.25rem;
+}
+
+.trigger-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+}
+
+.trigger-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background-color: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 0.4rem;
+    padding: 0.5rem 0.75rem;
+}
+
+.trigger-row.current-row {
+    background-color: #eff6ff;
+    border-color: #bfdbfe;
+}
+
+.trigger-row.current-row .trigger-label {
+    color: #1e40af;
+    font-weight: 600;
+}
+
+.trigger-row.current-row .trigger-value {
+    color: #1e3a8a;
+}
+
+.trigger-row.buffer-row {
+    background-color: #ffffff;
+    border-style: dashed;
+}
+
+.trigger-status-note {
+    font-size: 0.78rem;
+    padding: 0.1rem 0.25rem 0.15rem 0.25rem;
+    color: #475569;
+}
+
+.trigger-label {
+    font-size: 0.85rem;
+    font-weight: 500;
+    color: #475569;
+    white-space: nowrap;
+}
+
+.trigger-row.buffer-row .trigger-label {
+    color: #64748b;
+    font-size: 0.82rem;
+}
+
+.trigger-value {
+    font-size: 1.05rem;
+    font-weight: 700;
+    color: #0f172a;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.trigger-row.buffer-row .trigger-value {
+    font-size: 0.98rem;
+    font-weight: 600;
+    color: #334155;
+}
+
+.trigger-divider {
+    height: 0.2rem;
+}
+
+.trigger-card-footer {
+    font-size: 0.78rem;
+    color: #64748b;
+    padding-top: 0.35rem;
+    border-top: 1px solid #f1f5f9;
+}
+
+.status-pill-above {
+    color: #166534;
+    font-weight: 600;
+}
+
+.status-pill-below {
+    color: #991b1b;
+    font-weight: 600;
+}
+
 /* Responsive Design */
 @media (max-width: 768px) {
     .stApp {

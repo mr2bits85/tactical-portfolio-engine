@@ -22,9 +22,9 @@ The previous iteration of this app was over-engineered. We are doing a "Soft Res
 - [x] **Step 5: Quant Freshness.** Add configurable 7-day fail-closed logic (`QUANT_RATING_MAX_AGE_DAYS = 7`) to globally discard/ignore expired Quant Ratings across UI and calculations.
 
 ## Phase 3: TQQQ Manager (MVP)
-- [ ] **Step 1: Indicators.** Calculate current price, 45-day EMA, 235-day EMA, and ADX (using a strict threshold of 25 to confirm trends).
-- [ ] **Step 2: Dashboard UI.** Build a clean dashboard displaying these 4 metrics clearly.
-- [ ] **Step 3: Action Logic.** Display explicit "Bullish", "Bearish", or "Wait" signals based on the EMA crossovers and ADX > 25 rule.
+- [x] **Step 1: Indicators.** Calculate QQQ current price, 45-day EMA, 235-day EMA, and 14-day Wilder ADX (strict threshold of 25) via `tqqq_service.py`.
+- [x] **Step 2: Dashboard UI.** Build a clean dashboard (`pages/3_TQQQ_Manager.py`) displaying all 4 metrics, Broker Trigger & 5% Buffer Reference (QQQ + same-day TQQQ), 1-year Altair charts, and user TQQQ holdings.
+- [x] **Step 3: Action Logic.** Display explicit 3-tier Exposure State (Bullish 100%, Cautiously Optimistic 50%, Bearish 0%) and independent ADX > 25 Buy Gate (bypassed for Bearish protective exits).
 
 ## Phase 4: Core vs. Momentum
 - [ ] **Step 1: Portfolio Segmentation.** Update the UI to parse the uploaded portfolio into two distinct buckets: "Core" and "Momentum".
