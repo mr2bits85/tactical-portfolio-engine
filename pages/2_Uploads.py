@@ -211,7 +211,7 @@ try:
                     _reset_portfolio_upload_state()
                     st.rerun()
 
-        # Step 3: Confirm & Missing-Account Safety Guard
+        # Step 3: Confirm & Smart Missing-Account Safety Guard
         elif st.session_state.upload_step == 3:
             parsed_upload = st.session_state.parsed_upload
             if parsed_upload is None:
@@ -219,27 +219,20 @@ try:
                 st.rerun()
 
             st.markdown("### Step 3: Confirm & Save Portfolio State")
-            st.warning(
-                "⚠️ **Authoritative Replace:** Confirming will **wipe and replace** existing holdings "
-                "for every account included in this CSV."
-            )
 
-            summary_rows = []
-            for acct_name, holdings in parsed_upload.accounts.items():
-                eq_cnt = sum(1 for h in holdings if h["asset_type"] == ASSET_EQUITY)
-                cash_cnt = sum(1 for h in holdings if h["asset_type"] == ASSET_CASH)
-                opt_cnt = sum(1 for h in holdings if h["asset_type"] == ASSET_OPTION)
-                summary_rows.append(
-                    {
-                        "Account": acct_name,
-                        "Total Positions": len(holdings),
-                        "Equities": eq_cnt,
-                        "Cash": cash_cnt,
-                        "Options": opt_cnt,
-                        "Action": "Wipe & Replace",
-                    }
-                )
-            st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
+            # Check existing Fidelity accounts for this user so we only warn when appropriate
+            from sqlalchemy import select as _sa_select
+            from models import BrokerageAccounts as _BrokerageAccounts
+
+            existing_acct_nums = set(
+                session.execute(
+                    _sa_select(_BrokerageAccounts.account_number).where(
+                        _BrokerageAccounts.user_id == current_user_id,
+                        _BrokerageAccounts.broker_name == "Fidelity",
+                    )
+                ).scalars().all()
+            )
+            is_first_upload = len(existing_acct_nums) == 0
 
             missing_accounts = find_missing_user_accounts(
                 session,
@@ -248,34 +241,66 @@ try:
                 broker_name="Fidelity",
             )
 
-            confirmed_wipes = []
+            summary_rows = []
+            for acct_name, holdings in parsed_upload.accounts.items():
+                eq_cnt = sum(1 for h in holdings if h["asset_type"] == ASSET_EQUITY)
+                cash_cnt = sum(1 for h in holdings if h["asset_type"] == ASSET_CASH)
+                opt_cnt = sum(1 for h in holdings if h["asset_type"] == ASSET_OPTION)
+                action_label = (
+                    "New Account"
+                    if acct_name not in existing_acct_nums
+                    else "Update Holdings"
+                )
+                summary_rows.append(
+                    {
+                        "Account": acct_name,
+                        "Total Positions": len(holdings),
+                        "Equities": eq_cnt,
+                        "Cash": cash_cnt,
+                        "Options": opt_cnt,
+                        "Action": action_label,
+                    }
+                )
+            st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
+
+            accounts_to_wipe: List[str] = []
             if missing_accounts:
                 st.markdown("---")
                 st.warning(
-                    "⚠️ **Expected Account(s) Missing From This CSV:** "
-                    "The following account(s) currently have holdings in your portfolio but were not in this file. "
-                    "By default, their existing holdings will be **kept**. Check an account ONLY to confirm it now has **0 holdings** and should be wiped."
+                    "⚠️ **Warning:** The accounts listed below had 0 holdings in the CSV uploaded. "
+                    "Verify that these accounts are no longer active before proceeding. "
+                    "These accounts will be wiped and removed if you continue."
                 )
-                for missing in missing_accounts:
-                    acct_num = missing["account_number"]
-                    pos_cnt = missing["position_count"]
-                    checked = st.checkbox(
-                        f"Confirm `{acct_num}` now has 0 holdings (wipe {pos_cnt} existing position(s))",
-                        value=False,
-                        key=f"confirm_wipe_missing_{missing['account_id']}",
-                    )
-                    if checked:
-                        confirmed_wipes.append(acct_num)
+                missing_table = [
+                    {
+                        "Empty Account (0 Holdings in CSV)": m["account_number"],
+                        "Currently Stored Positions": m["position_count"],
+                        "Action If You Continue": "Wipe & Remove Holdings",
+                    }
+                    for m in missing_accounts
+                ]
+                st.dataframe(pd.DataFrame(missing_table), use_container_width=True, hide_index=True)
+                accounts_to_wipe = [m["account_number"] for m in missing_accounts]
+
+            confirm_btn_label = (
+                "Confirm & Save Portfolio"
+                if is_first_upload
+                else (
+                    "Confirm & Continue (Wipe Empty Accounts)"
+                    if missing_accounts
+                    else "Confirm & Update Portfolio"
+                )
+            )
 
             col1, col2 = st.columns(2)
             with col1:
-                if st.button("Confirm & Overwrite Portfolio State", type="primary", key="confirm_override_btn"):
+                if st.button(confirm_btn_label, type="primary", key="confirm_override_btn"):
                     try:
                         result = execute_state_override(
                             parsed_upload,
                             session,
                             user_id=current_user_id,
-                            accounts_to_wipe=confirmed_wipes,
+                            accounts_to_wipe=accounts_to_wipe,
                             broker_name="Fidelity",
                         )
                         msg = (
@@ -285,7 +310,7 @@ try:
                         if result["accounts_wiped"] > 0:
                             msg += (
                                 f" Also cleared **{result['positions_wiped']}** position(s) from "
-                                f"**{result['accounts_wiped']}** confirmed-empty account(s)."
+                                f"**{result['accounts_wiped']}** empty account(s)."
                             )
                         st.session_state.upload_success_msg = msg
                         _reset_portfolio_upload_state()

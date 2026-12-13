@@ -320,6 +320,26 @@ class TestSegmentationAndAckPersistence(unittest.TestCase):
             ACK_UNREVIEWED,
         )
 
+    def test_personal_notes_persistence_isolation_and_bucket_preservation(self):
+        # Notes on an unassigned symbol do not pollute get_user_categories
+        self.svc.set_user_ticker_notes(1, "mu", "Long-term AI memory thesis intact.")
+        self.assertEqual(self.svc.get_user_ticker_notes(1, "MU"), "Long-term AI memory thesis intact.")
+        self.assertEqual(self.svc.get_user_ticker_notes(2, "MU"), "")
+        self.assertEqual(self.svc.get_user_categories(1), {})
+
+        # Assigning a bucket preserves notes; unassigning a bucket ALSO preserves notes
+        self.svc.set_user_category(1, "MU", BUCKET_CORE)
+        self.assertEqual(self.svc.get_user_categories(1), {"MU": BUCKET_CORE})
+        self.assertEqual(self.svc.get_user_ticker_notes(1, "MU"), "Long-term AI memory thesis intact.")
+
+        self.svc.set_user_category(1, "MU", BUCKET_UNASSIGNED)
+        self.assertEqual(self.svc.get_user_categories(1), {})
+        self.assertEqual(self.svc.get_user_ticker_notes(1, "MU"), "Long-term AI memory thesis intact.")
+
+        # Clearing notes while unassigned cleans up the row cleanly
+        self.svc.set_user_ticker_notes(1, "MU", "   ")
+        self.assertEqual(self.svc.get_user_ticker_notes(1, "MU"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -764,8 +764,22 @@ try:
                 f"ℹ️ **{', '.join(dedicated_symbols)}** is managed on the dedicated **📊 TQQQ Manager** page."
             )
 
-        # Full Account-Level Equities & Cash Table
-        st.markdown("### All Equities & Cash (By Account)")
+        # Full Account-Level Equities & Cash Table + Quick Stock Detail Jump
+        tbl_hdr_col, jump_sym_col, jump_btn_col = st.columns([3, 1.5, 1])
+        with tbl_hdr_col:
+            st.markdown("### All Equities & Cash (By Account)")
+        with jump_sym_col:
+            inspect_sym_choice = st.selectbox(
+                "Inspect Stock Detail",
+                options=sorted(equity_symbols),
+                label_visibility="collapsed",
+                key="all_holdings_inspect_sym",
+            )
+        with jump_btn_col:
+            if st.button("🔎 Details", use_container_width=True, key="all_holdings_open_detail"):
+                st.session_state["selected_detail_symbol"] = inspect_sym_choice
+                st.query_params["symbol"] = inspect_sym_choice
+                st.switch_page("pages/6_Stock_Detail.py")
         rows_for_ui = []
         for row in equity_cash_rows:
             asset_type = row.asset_type or ASSET_EQUITY
@@ -904,123 +918,170 @@ try:
 
             core_cards.sort(
                 key=lambda item: (
-                    0 if item["ack"].status == ACK_NEEDS_UPDATE else 1,
                     PRIORITY_SORT_ORDER.get(item["eval"].priority, 9),
+                    0 if item["ack"].status == ACK_NEEDS_UPDATE else 1,
                     item["symbol"],
                 )
             )
 
-            urgent_cnt = sum(1 for c in core_cards if c["eval"].priority == PRIORITY_URGENT)
-            opp_cnt = sum(1 for c in core_cards if c["eval"].priority == PRIORITY_OPPORTUNITY)
-            ok_cnt = sum(1 for c in core_cards if c["eval"].priority == PRIORITY_ON_TRACK)
-            reviewed_cnt = sum(1 for c in core_cards if c["ack"].status == ACK_ACTIVE)
+            active_core_cards = [c for c in core_cards if c["ack"].status != ACK_ACTIVE]
+            reviewed_core_cards = [c for c in core_cards if c["ack"].status == ACK_ACTIVE]
 
-            p1, p2, p3, p4 = st.columns(4)
-            p1.metric("🔍 Needs Review", urgent_cnt)
-            p2.metric("🟢 Buy / Trim Opportunity", opp_cnt)
-            p3.metric("✅ On Track", ok_cnt)
-            p4.metric("👁️ Reviewed (Hidden)", reviewed_cnt)
+            urgent_cnt = sum(1 for c in active_core_cards if c["eval"].priority == PRIORITY_URGENT)
+            opp_cnt = sum(1 for c in active_core_cards if c["eval"].priority == PRIORITY_OPPORTUNITY)
+            ok_cnt = sum(1 for c in active_core_cards if c["eval"].priority == PRIORITY_ON_TRACK)
+            reviewed_cnt = len(reviewed_core_cards)
 
-            f_col1, f_col2, f_col3 = st.columns([2, 2, 1])
-            with f_col1:
-                hide_reviewed = st.checkbox(
-                    f"Hide Reviewed / Acknowledged ({reviewed_cnt})",
-                    value=True,
-                    key="core_hide_reviewed",
-                )
-            with f_col2:
-                priority_filter = st.selectbox(
-                    "Filter Core Status",
-                    ["All", "Needs Review Only", "Opportunities Only", "On Track Only"],
-                    index=0,
-                    label_visibility="collapsed",
-                    key="core_priority_filter",
-                )
-            with f_col3:
-                if reviewed_cnt > 0 and st.button(
-                    "↩️ Reset All",
+            if "core_active_view" not in st.session_state:
+                st.session_state["core_active_view"] = "ALL_ACTIVE"
+            active_core_view = st.session_state["core_active_view"]
+
+            # Clickable Top Summary Filter Cards
+            p0, p1, p2, p3, p4 = st.columns(5)
+            with p0:
+                if st.button(
+                    f"📋 All Active ({len(active_core_cards)})",
+                    type="primary" if active_core_view == "ALL_ACTIVE" else "secondary",
                     use_container_width=True,
-                    key="core_reset_all_acks",
+                    key="core_filter_all_active",
                 ):
-                    strategy_service.clear_all_bucket_acknowledgements(current_user_id, BUCKET_CORE)
+                    st.session_state["core_active_view"] = "ALL_ACTIVE"
+                    st.rerun()
+            with p1:
+                if st.button(
+                    f"🔍 Needs Review ({urgent_cnt})",
+                    type="primary" if active_core_view == PRIORITY_URGENT else "secondary",
+                    use_container_width=True,
+                    key="core_filter_urgent",
+                ):
+                    st.session_state["core_active_view"] = PRIORITY_URGENT
+                    st.rerun()
+            with p2:
+                if st.button(
+                    f"🟢 Buy / Trim ({opp_cnt})",
+                    type="primary" if active_core_view == PRIORITY_OPPORTUNITY else "secondary",
+                    use_container_width=True,
+                    key="core_filter_opp",
+                ):
+                    st.session_state["core_active_view"] = PRIORITY_OPPORTUNITY
+                    st.rerun()
+            with p3:
+                if st.button(
+                    f"✅ On Track ({ok_cnt})",
+                    type="primary" if active_core_view == PRIORITY_ON_TRACK else "secondary",
+                    use_container_width=True,
+                    key="core_filter_ok",
+                ):
+                    st.session_state["core_active_view"] = PRIORITY_ON_TRACK
+                    st.rerun()
+            with p4:
+                if st.button(
+                    f"👁️ Reviewed ({reviewed_cnt})",
+                    type="primary" if active_core_view == "REVIEWED" else "secondary",
+                    use_container_width=True,
+                    key="core_filter_reviewed",
+                ):
+                    st.session_state["core_active_view"] = "REVIEWED"
                     st.rerun()
 
-            visible_core = []
-            for item in core_cards:
-                if hide_reviewed and item["ack"].status == ACK_ACTIVE:
-                    continue
-                if priority_filter == "Needs Review Only" and item["eval"].priority != PRIORITY_URGENT:
-                    continue
-                if priority_filter == "Opportunities Only" and item["eval"].priority != PRIORITY_OPPORTUNITY:
-                    continue
-                if priority_filter == "On Track Only" and item["eval"].priority != PRIORITY_ON_TRACK:
-                    continue
-                visible_core.append(item)
+            if reviewed_cnt > 0:
+                _rc1, rc2 = st.columns([4.5, 1])
+                with rc2:
+                    if st.button("↩️ Reset Reviewed", use_container_width=True, key="core_reset_all_acks"):
+                        strategy_service.clear_all_bucket_acknowledgements(current_user_id, BUCKET_CORE)
+                        st.session_state["core_active_view"] = "ALL_ACTIVE"
+                        st.rerun()
+
+            if active_core_view == "REVIEWED":
+                visible_core = reviewed_core_cards
+            elif active_core_view == "ALL_ACTIVE":
+                visible_core = active_core_cards
+            else:
+                visible_core = [c for c in active_core_cards if c["eval"].priority == active_core_view]
 
             if not visible_core:
-                if reviewed_cnt > 0 and hide_reviewed:
+                if active_core_view == "ALL_ACTIVE" and reviewed_cnt > 0:
                     st.success(
                         f"🎉 All **{len(core_symbols)}** Core holding(s) have been reviewed! "
-                        "Uncheck **Hide Reviewed** above to view them again, or they will resurface automatically if a signal changes."
+                        "Click **👁️ Reviewed** above to inspect them, or they will resurface automatically if a signal changes."
                     )
                 else:
-                    st.info("No Core holdings match the current filter.")
+                    st.info("No Core holdings in this status group right now.")
             else:
-                for item in visible_core:
-                    sym = item["symbol"]
-                    ev: CoreEvaluation = item["eval"]
-                    ack: AckEvaluation = item["ack"]
+                core_sections = [
+                    (PRIORITY_URGENT, "🔍 Needs Review"),
+                    (PRIORITY_OPPORTUNITY, "🟢 Buy Zone & Optional Trim Opportunities"),
+                    (PRIORITY_ON_TRACK, "✅ Healthy Core Hold"),
+                ]
+                for prio_key, section_title in core_sections:
+                    group_items = [it for it in visible_core if it["eval"].priority == prio_key]
+                    if not group_items:
+                        continue
+                    st.markdown(f"#### {section_title} ({len(group_items)})")
+                    for item in group_items:
+                        sym = item["symbol"]
+                        ev: CoreEvaluation = item["eval"]
+                        ack: AckEvaluation = item["ack"]
 
-                    _render_core_action_card(
-                        pos=item["pos"],
-                        quote=item["quote"],
-                        quant_res=item["quant"],
-                        tech=item["tech"],
-                        evaluation=ev,
-                        ack_eval=ack,
-                    )
+                        _render_core_action_card(
+                            pos=item["pos"],
+                            quote=item["quote"],
+                            quant_res=item["quant"],
+                            tech=item["tech"],
+                            evaluation=ev,
+                            ack_eval=ack,
+                        )
 
-                    c_btn1, c_btn2, _c_sp = st.columns([1.8, 1.5, 2.7])
-                    with c_btn1:
-                        if ack.status == ACK_ACTIVE:
+                        c_btn1, c_btn2, c_btn3, _c_sp = st.columns([1.8, 1.3, 1.5, 1.4])
+                        with c_btn1:
+                            if ack.status == ACK_ACTIVE:
+                                if st.button(
+                                    f"↩️ Unmark Reviewed ({ack.acknowledged_at_et_str[:10]})",
+                                    key=f"core_unmark_{sym}",
+                                    use_container_width=True,
+                                ):
+                                    strategy_service.clear_acknowledged_action(
+                                        current_user_id, sym, BUCKET_CORE
+                                    )
+                                    st.rerun()
+                            else:
+                                if st.button(
+                                    f"✅ Mark Reviewed (Hide {DEFAULT_REVIEW_SNOOZE_DAYS}d)",
+                                    key=f"core_review_{sym}",
+                                    use_container_width=True,
+                                ):
+                                    strategy_service.mark_action_acknowledged(
+                                        user_id=current_user_id,
+                                        symbol=sym,
+                                        bucket=BUCKET_CORE,
+                                        action_type="REVIEWED",
+                                        rule_name=ev.rule_name,
+                                        recommended_price=ev.trigger_price,
+                                        details=ev.status_badge,
+                                        snooze_days=DEFAULT_REVIEW_SNOOZE_DAYS,
+                                    )
+                                    st.rerun()
+                        with c_btn2:
                             if st.button(
-                                f"↩️ Unmark Reviewed ({ack.acknowledged_at_et_str[:10]})",
-                                key=f"core_unmark_{sym}",
+                                f"🔎 Details",
+                                key=f"core_detail_{sym}",
                                 use_container_width=True,
                             ):
-                                strategy_service.clear_acknowledged_action(
-                                    current_user_id, sym, BUCKET_CORE
-                                )
-                                st.rerun()
-                        else:
+                                st.session_state["selected_detail_symbol"] = sym
+                                st.query_params["symbol"] = sym
+                                st.switch_page("pages/6_Stock_Detail.py")
+                        with c_btn3:
                             if st.button(
-                                f"✅ Mark Reviewed (Hide {DEFAULT_REVIEW_SNOOZE_DAYS}d)",
-                                key=f"core_review_{sym}",
+                                "🚀 Move to Momentum",
+                                key=f"core_to_mom_{sym}",
                                 use_container_width=True,
                             ):
-                                strategy_service.mark_action_acknowledged(
-                                    user_id=current_user_id,
-                                    symbol=sym,
-                                    bucket=BUCKET_CORE,
-                                    action_type="REVIEWED",
-                                    rule_name=ev.rule_name,
-                                    recommended_price=ev.trigger_price,
-                                    details=ev.status_badge,
-                                    snooze_days=DEFAULT_REVIEW_SNOOZE_DAYS,
+                                strategy_service.set_user_category(current_user_id, sym, BUCKET_MOMENTUM)
+                                st.session_state["portfolio_flash_msg"] = (
+                                    f"Moved **{sym}** from Core → Momentum."
                                 )
                                 st.rerun()
-                    with c_btn2:
-                        if st.button(
-                            "🚀 Move to Momentum",
-                            key=f"core_to_mom_{sym}",
-                            use_container_width=True,
-                        ):
-                            strategy_service.set_user_category(current_user_id, sym, BUCKET_MOMENTUM)
-                            st.session_state["portfolio_flash_msg"] = (
-                                f"Moved **{sym}** from Core → Momentum."
-                            )
-                            st.rerun()
-                    st.markdown("")
+                        st.markdown("")
 
     # ==========================================================
     # Tab 3: Momentum Dashboard (Action Cards + Broker Order Tracking)
@@ -1076,131 +1137,178 @@ try:
 
             mom_cards.sort(
                 key=lambda item: (
-                    0 if item["ack"].status == ACK_NEEDS_UPDATE else 1,
                     PRIORITY_SORT_ORDER.get(item["eval"].priority, 9),
+                    0 if item["ack"].status == ACK_NEEDS_UPDATE else 1,
                     item["symbol"],
                 )
             )
 
-            m_urgent = sum(1 for c in mom_cards if c["eval"].priority == PRIORITY_URGENT)
-            m_ratchet = sum(1 for c in mom_cards if c["eval"].priority == PRIORITY_OPPORTUNITY)
-            m_active = sum(1 for c in mom_cards if c["eval"].priority == PRIORITY_ON_TRACK)
-            m_placed = sum(1 for c in mom_cards if c["ack"].status == ACK_ACTIVE)
+            active_mom_cards = [c for c in mom_cards if c["ack"].status != ACK_ACTIVE]
+            placed_mom_cards = [c for c in mom_cards if c["ack"].status == ACK_ACTIVE]
 
-            mp1, mp2, mp3, mp4 = st.columns(4)
-            mp1.metric("🛡️ Urgent / Downside", m_urgent)
-            mp2.metric("🚀 Profit Ratchet", m_ratchet)
-            mp3.metric("🛡️ Active Protection", m_active)
-            mp4.metric("✅ Orders Placed", m_placed)
+            m_urgent = sum(1 for c in active_mom_cards if c["eval"].priority == PRIORITY_URGENT)
+            m_ratchet = sum(1 for c in active_mom_cards if c["eval"].priority == PRIORITY_OPPORTUNITY)
+            m_active = sum(1 for c in active_mom_cards if c["eval"].priority == PRIORITY_ON_TRACK)
+            m_placed = len(placed_mom_cards)
 
-            mf1, mf2, mf3 = st.columns([2, 2, 1])
-            with mf1:
-                hide_orders_placed = st.checkbox(
-                    f"Hide Orders Placed at Broker ({m_placed})",
-                    value=True,
-                    key="mom_hide_placed",
-                )
-            with mf2:
-                mom_filter = st.selectbox(
-                    "Filter Momentum Status",
-                    ["All", "Urgent / Downside Only", "Profit Ratchet Only", "Active Protection Only"],
-                    index=0,
-                    label_visibility="collapsed",
-                    key="mom_priority_filter",
-                )
-            with mf3:
-                if m_placed > 0 and st.button(
-                    "↩️ Reset All",
+            if "mom_active_view" not in st.session_state:
+                st.session_state["mom_active_view"] = "ALL_ACTIVE"
+            active_mom_view = st.session_state["mom_active_view"]
+
+            # Clickable Top Summary Filter Cards
+            mp0, mp1, mp2, mp3, mp4 = st.columns(5)
+            with mp0:
+                if st.button(
+                    f"📋 All Active ({len(active_mom_cards)})",
+                    type="primary" if active_mom_view == "ALL_ACTIVE" else "secondary",
                     use_container_width=True,
-                    key="mom_reset_all_acks",
+                    key="mom_filter_all_active",
                 ):
-                    strategy_service.clear_all_bucket_acknowledgements(
-                        current_user_id, BUCKET_MOMENTUM
-                    )
+                    st.session_state["mom_active_view"] = "ALL_ACTIVE"
+                    st.rerun()
+            with mp1:
+                if st.button(
+                    f"🛡️ Urgent / Downside ({m_urgent})",
+                    type="primary" if active_mom_view == PRIORITY_URGENT else "secondary",
+                    use_container_width=True,
+                    key="mom_filter_urgent",
+                ):
+                    st.session_state["mom_active_view"] = PRIORITY_URGENT
+                    st.rerun()
+            with mp2:
+                if st.button(
+                    f"🚀 Profit Ratchet ({m_ratchet})",
+                    type="primary" if active_mom_view == PRIORITY_OPPORTUNITY else "secondary",
+                    use_container_width=True,
+                    key="mom_filter_ratchet",
+                ):
+                    st.session_state["mom_active_view"] = PRIORITY_OPPORTUNITY
+                    st.rerun()
+            with mp3:
+                if st.button(
+                    f"🛡️ Active Protection ({m_active})",
+                    type="primary" if active_mom_view == PRIORITY_ON_TRACK else "secondary",
+                    use_container_width=True,
+                    key="mom_filter_active",
+                ):
+                    st.session_state["mom_active_view"] = PRIORITY_ON_TRACK
+                    st.rerun()
+            with mp4:
+                if st.button(
+                    f"✅ Orders Placed ({m_placed})",
+                    type="primary" if active_mom_view == "PLACED" else "secondary",
+                    use_container_width=True,
+                    key="mom_filter_placed",
+                ):
+                    st.session_state["mom_active_view"] = "PLACED"
                     st.rerun()
 
-            visible_mom = []
-            for item in mom_cards:
-                if hide_orders_placed and item["ack"].status == ACK_ACTIVE:
-                    continue
-                if mom_filter == "Urgent / Downside Only" and item["eval"].priority != PRIORITY_URGENT:
-                    continue
-                if mom_filter == "Profit Ratchet Only" and item["eval"].priority != PRIORITY_OPPORTUNITY:
-                    continue
-                if mom_filter == "Active Protection Only" and item["eval"].priority != PRIORITY_ON_TRACK:
-                    continue
-                visible_mom.append(item)
+            if m_placed > 0:
+                _mr1, mr2 = st.columns([4.5, 1])
+                with mr2:
+                    if st.button("↩️ Reset Orders", use_container_width=True, key="mom_reset_all_acks"):
+                        strategy_service.clear_all_bucket_acknowledgements(
+                            current_user_id, BUCKET_MOMENTUM
+                        )
+                        st.session_state["mom_active_view"] = "ALL_ACTIVE"
+                        st.rerun()
+
+            if active_mom_view == "PLACED":
+                visible_mom = placed_mom_cards
+            elif active_mom_view == "ALL_ACTIVE":
+                visible_mom = active_mom_cards
+            else:
+                visible_mom = [c for c in active_mom_cards if c["eval"].priority == active_mom_view]
 
             if not visible_mom:
-                if m_placed > 0 and hide_orders_placed:
+                if active_mom_view == "ALL_ACTIVE" and m_placed > 0:
                     st.success(
                         f"🎉 Orders are placed at your broker for all **{len(momentum_symbols)}** Momentum holding(s)! "
-                        "Uncheck **Hide Orders Placed** above to inspect them, or they will automatically reappear if a stop/rule updates."
+                        "Click **✅ Orders Placed** above to inspect them, or they will automatically reappear if a stop/rule updates."
                     )
                 else:
-                    st.info("No Momentum holdings match the current filter.")
+                    st.info("No Momentum holdings in this status group right now.")
             else:
-                for item in visible_mom:
-                    sym = item["symbol"]
-                    ev: MomentumEvaluation = item["eval"]
-                    ack: AckEvaluation = item["ack"]
+                mom_sections = [
+                    (PRIORITY_URGENT, "🛡️ Urgent / Downside Action Plan"),
+                    (PRIORITY_OPPORTUNITY, "🚀 Profit Ratchet & Trailing Stops"),
+                    (PRIORITY_ON_TRACK, "🛡️ Active Protection"),
+                ]
+                for prio_key, section_title in mom_sections:
+                    group_items = [it for it in visible_mom if it["eval"].priority == prio_key]
+                    if not group_items:
+                        continue
+                    st.markdown(f"#### {section_title} ({len(group_items)})")
+                    for item in group_items:
+                        sym = item["symbol"]
+                        ev: MomentumEvaluation = item["eval"]
+                        ack: AckEvaluation = item["ack"]
 
-                    _render_momentum_action_card(
-                        pos=item["pos"],
-                        quote=item["quote"],
-                        quant_res=item["quant"],
-                        tech=item["tech"],
-                        evaluation=ev,
-                        ack_eval=ack,
-                    )
+                        _render_momentum_action_card(
+                            pos=item["pos"],
+                            quote=item["quote"],
+                            quant_res=item["quant"],
+                            tech=item["tech"],
+                            evaluation=ev,
+                            ack_eval=ack,
+                        )
 
-                    # Footer: Primary "Confirm Order Placed at Broker" button + Move to Core
-                    was_placed = ack.status == ACK_ACTIVE
-                    m_btn1, m_btn2, m_meta = st.columns([2.2, 1.5, 2.3])
-                    with m_btn1:
-                        if was_placed:
+                        # Footer: Primary "Confirm Order Placed at Broker" + Details + Move to Core
+                        was_placed = ack.status == ACK_ACTIVE
+                        m_btn1, m_btn2, m_btn3, m_meta = st.columns([2.2, 1.1, 1.4, 1.3])
+                        with m_btn1:
+                            if was_placed:
+                                if st.button(
+                                    f"↩️ Undo Order Placed ({ack.acknowledged_at_et_str[:10]})",
+                                    key=f"mom_order_undo_{sym}",
+                                    use_container_width=True,
+                                ):
+                                    strategy_service.clear_acknowledged_action(
+                                        current_user_id, sym, BUCKET_MOMENTUM
+                                    )
+                                    st.rerun()
+                            else:
+                                if st.button(
+                                    "✅ Confirm Order Placed at Broker",
+                                    type="primary",
+                                    key=f"mom_order_confirm_{sym}",
+                                    use_container_width=True,
+                                ):
+                                    strategy_service.mark_action_acknowledged(
+                                        user_id=current_user_id,
+                                        symbol=sym,
+                                        bucket=BUCKET_MOMENTUM,
+                                        action_type="ORDER_PLACED",
+                                        rule_name=ev.rule_name,
+                                        recommended_price=ev.trigger_price,
+                                        details=ev.recommended_order_summary,
+                                        snooze_days=DEFAULT_REVIEW_SNOOZE_DAYS,
+                                    )
+                                    st.rerun()
+                        with m_btn2:
                             if st.button(
-                                f"↩️ Undo Order Placed ({ack.acknowledged_at_et_str[:10]})",
-                                key=f"mom_order_undo_{sym}",
+                                "🔎 Details",
+                                key=f"mom_detail_{sym}",
                                 use_container_width=True,
                             ):
-                                strategy_service.clear_acknowledged_action(
-                                    current_user_id, sym, BUCKET_MOMENTUM
-                                )
-                                st.rerun()
-                        else:
+                                st.session_state["selected_detail_symbol"] = sym
+                                st.query_params["symbol"] = sym
+                                st.switch_page("pages/6_Stock_Detail.py")
+                        with m_btn3:
                             if st.button(
-                                "✅ Confirm Order Placed at Broker",
-                                type="primary",
-                                key=f"mom_order_confirm_{sym}",
+                                "🏛️ Move to Core",
+                                key=f"mom_to_core_{sym}",
                                 use_container_width=True,
                             ):
-                                strategy_service.mark_action_acknowledged(
-                                    user_id=current_user_id,
-                                    symbol=sym,
-                                    bucket=BUCKET_MOMENTUM,
-                                    action_type="ORDER_PLACED",
-                                    rule_name=ev.rule_name,
-                                    recommended_price=ev.trigger_price,
-                                    details=ev.recommended_order_summary,
-                                    snooze_days=DEFAULT_REVIEW_SNOOZE_DAYS,
+                                strategy_service.set_user_category(current_user_id, sym, BUCKET_CORE)
+                                st.session_state["portfolio_flash_msg"] = (
+                                    f"Moved **{sym}** from Momentum → Core."
                                 )
                                 st.rerun()
-                    with m_btn2:
-                        if st.button(
-                            "🏛️ Move to Core",
-                            key=f"mom_to_core_{sym}",
-                            use_container_width=True,
-                        ):
-                            strategy_service.set_user_category(current_user_id, sym, BUCKET_CORE)
-                            st.session_state["portfolio_flash_msg"] = (
-                                f"Moved **{sym}** from Momentum → Core."
-                            )
-                            st.rerun()
-                    with m_meta:
-                        if was_placed:
-                            st.caption(f"✅ Placed at broker: {ack.acknowledged_at_et_str}")
-                    st.markdown("")
+                        with m_meta:
+                            if was_placed:
+                                st.caption(f"✅ Placed: {ack.acknowledged_at_et_str}")
+                        st.markdown("")
 
     # ==========================================================
     # Tab 4: Dedicated Options Holdings

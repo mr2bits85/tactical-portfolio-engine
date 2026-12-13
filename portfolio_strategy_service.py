@@ -1258,17 +1258,20 @@ class PortfolioStrategyService:
         self.session = session
 
     def get_user_categories(self, user_id: int) -> Dict[str, str]:
-        """Return `{UPPER_SYMBOL: category}` for all saved bucket assignments of `user_id`."""
+        """Return `{UPPER_SYMBOL: category}` for assigned (`Core`/`Momentum`) buckets of `user_id`."""
         stmt = select(UserTickerSettings).where(UserTickerSettings.user_id == user_id)
         rows = self.session.execute(stmt).scalars().all()
         return {
             (r.symbol or "").strip().upper(): r.category
             for r in rows
-            if r.symbol and r.category
+            if r.symbol and r.category and r.category != BUCKET_UNASSIGNED
         }
 
     def set_user_category(self, user_id: int, symbol: str, category: str) -> None:
-        """Upsert a symbol's bucket (`Core` or `Momentum`) or delete if set to `Unassigned`."""
+        """
+        Upsert a symbol's bucket (`Core` or `Momentum`). If set to `Unassigned`,
+        preserves the row when personal notes exist so notes are never lost.
+        """
         sym = (symbol or "").strip().upper()
         if not sym:
             raise ValueError("Symbol cannot be empty.")
@@ -1277,11 +1280,17 @@ class PortfolioStrategyService:
 
         try:
             if category == BUCKET_UNASSIGNED:
-                stmt = delete(UserTickerSettings).where(
-                    UserTickerSettings.user_id == user_id,
-                    UserTickerSettings.symbol == sym,
-                )
-                self.session.execute(stmt)
+                existing = self.session.execute(
+                    select(UserTickerSettings).where(
+                        UserTickerSettings.user_id == user_id,
+                        UserTickerSettings.symbol == sym,
+                    )
+                ).scalar_one_or_none()
+                if existing is not None:
+                    if existing.notes and existing.notes.strip():
+                        existing.category = BUCKET_UNASSIGNED
+                    else:
+                        self.session.delete(existing)
             else:
                 bind = self.session.get_bind()
                 dialect_name = bind.dialect.name if bind is not None else "postgresql"
@@ -1314,12 +1323,17 @@ class PortfolioStrategyService:
                 if not sym or category not in ASSIGNABLE_BUCKETS:
                     continue
                 if category == BUCKET_UNASSIGNED:
-                    self.session.execute(
-                        delete(UserTickerSettings).where(
+                    existing = self.session.execute(
+                        select(UserTickerSettings).where(
                             UserTickerSettings.user_id == user_id,
                             UserTickerSettings.symbol == sym,
                         )
-                    )
+                    ).scalar_one_or_none()
+                    if existing is not None:
+                        if existing.notes and existing.notes.strip():
+                            existing.category = BUCKET_UNASSIGNED
+                        else:
+                            self.session.delete(existing)
                 else:
                     stmt = insert_fn(UserTickerSettings).values(
                         user_id=user_id,
@@ -1335,6 +1349,52 @@ class PortfolioStrategyService:
                 updated += 1
             self.session.commit()
             return updated
+        except Exception:
+            self.session.rollback()
+            raise
+
+    def get_user_ticker_notes(self, user_id: int, symbol: str) -> str:
+        """Return saved personal notes for `(user_id, symbol)`, or empty string if none."""
+        sym = (symbol or "").strip().upper()
+        if not sym:
+            return ""
+        stmt = select(UserTickerSettings.notes).where(
+            UserTickerSettings.user_id == user_id,
+            UserTickerSettings.symbol == sym,
+        )
+        val = self.session.execute(stmt).scalar_one_or_none()
+        return val or ""
+
+    def set_user_ticker_notes(self, user_id: int, symbol: str, notes: str) -> None:
+        """Upsert personal notes for `(user_id, symbol)` without altering an existing bucket."""
+        sym = (symbol or "").strip().upper()
+        if not sym:
+            raise ValueError("Symbol cannot be empty.")
+        cleaned_notes = (notes or "").strip() or None
+
+        try:
+            existing = self.session.execute(
+                select(UserTickerSettings).where(
+                    UserTickerSettings.user_id == user_id,
+                    UserTickerSettings.symbol == sym,
+                )
+            ).scalar_one_or_none()
+
+            if existing is not None:
+                if cleaned_notes is None and existing.category == BUCKET_UNASSIGNED:
+                    self.session.delete(existing)
+                else:
+                    existing.notes = cleaned_notes
+            elif cleaned_notes is not None:
+                self.session.add(
+                    UserTickerSettings(
+                        user_id=user_id,
+                        symbol=sym,
+                        category=BUCKET_UNASSIGNED,
+                        notes=cleaned_notes,
+                    )
+                )
+            self.session.commit()
         except Exception:
             self.session.rollback()
             raise

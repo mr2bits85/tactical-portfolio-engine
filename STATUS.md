@@ -32,5 +32,21 @@ The previous iteration of this app was over-engineered. We are doing a "Soft Res
 - [x] **Step 3: Momentum View.** Build the card-based Momentum dashboard (`pages/1_Portfolio.py`) with ATR-floored scaled trailing stops, MACD exhaustion, Falling Knife filter, and present-tense downside plans.
 - [x] **Step 4: Trigger Tracking.** Add a persistent "Order placed at broker" checkbox on Momentum cards (`recommendation_actions`) with automatic resurfacing when rules change, stops shift ≥ 2%, or 7 days elapse.
 
+## Next Session: MVP Polish & Refinements (Part 1 Complete)
+- [x] **Smart CSV Upload Warnings (`pages/2_Uploads.py`):**
+  - Suppresses wipe/replace warnings on first-time and normal uploads; shows the explicit missing-account warning and list of empty accounts only when previously saved accounts have 0 holdings in the uploaded CSV.
+- [x] **Symbol Mapping Guidance (`pages/5_Settings.py`):**
+  - Surfaces failing/unmapped portfolio symbols directly on **Settings → Symbol Mappings** showing both the failing Portfolio Symbol (`Raw Symbol`) and current invalid Yahoo lookup (`Provider Symbol`), with 1-click form pre-fill and clear guidance.
+- [x] **Status Grouping & Clickable Summary Cards (`pages/1_Portfolio.py`):**
+  - Groups holdings strictly by status under clear headings and converts top count summaries into clickable filter buttons (`All Active`, `Urgent/Review`, `Buy/Trim or Profit Ratchet`, `On Track/Active Protection`, `Reviewed/Orders Placed`).
+- [x] **Dedicated Stock Detail Page (`pages/6_Stock_Detail.py`):**
+  - Clickable from Portfolio cards/tables and Dashboard: all Seeking Alpha ratings (fail-closed `< 7d`), interactive 1-year Price + toggleable Moving Averages chart, full calculated technicals (`MACD`, `ATR`, `RSI`, `ADX`, SMAs, 52W High), per-account position table, and per-user personal **Notes** (`user_ticker_settings.notes`).
+- [~] **Bucket Naming & Small Long-Term / Speculative Positions *(Deferred for now)*:**
+  - Keeping Core & Momentum for now; revisit an optional long-term small/speculative bucket later if needed.
+
+## Upcoming: Part 2 & Part 3 Enhancements
+- [ ] **Part 2 — 3-Pass Decision Engine & Multi-Account Execution:** Refactor into Pass 1 (Quality / Quant / RS vs. SPY / Expiring Conviction Divergence) → Pass 2 (Price Action & Zones) → Pass 3 (Per-Account Execution & Per-Account Order Placed tracking + future `tax_treatment` on `brokerage_accounts`).
+- [ ] **Part 3 — Market Breadth Oscillator, Factor Grades & Discovery Watchlists:** Persist MarketEdge Oscillator & Recovery Confidence Score in `market_regime` (manual scan / scheduled job), ingest Seeking Alpha Factor Grades, and build Discovery Watchlists & Next-Dollar Ranking.
+
 ## Phase 5: Options Strategy Engine (Future Vision)
 - [ ] *Pending MVP Completion.* Will include grouping by underlying, unassigned leg alerts, strategy assignment (Wheel, Spreads, Butterflies), Profit/Loss charts using live Bid/Ask, and "Gatekeeper" logic (Moneyness, IVR > 60) for alternative pivot recommendations.

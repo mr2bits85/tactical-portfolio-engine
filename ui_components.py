@@ -43,6 +43,7 @@ def render_sidebar(current_user: Any) -> None:
         st.page_link("pages/2_Uploads.py", label="📤 Uploads", icon="📤")
         st.page_link("pages/3_TQQQ_Manager.py", label="📊 TQQQ Manager", icon="📈")
         st.page_link("pages/4_Discovery.py", label="🔍 Discovery", icon="🔎")
+        st.page_link("pages/6_Stock_Detail.py", label="🔎 Stock Detail", icon="📋")
         st.page_link("pages/5_Settings.py", label="⚙️ Settings", icon="⚙️")
         st.page_link("pages/_2_Resolution_Center.py", label="🔧 Resolution Center", icon="🔧")
 

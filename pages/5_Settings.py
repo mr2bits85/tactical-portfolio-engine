@@ -1,24 +1,31 @@
 """
 Tactical Portfolio Engine - Settings
-Admin controls and Symbol Mapping (Phase 1 Step 3 target).
+Admin controls, unmapped symbol diagnostics, and Global Symbol Mapping CRUD.
 """
-import streamlit as st
-import sys
 import os
+import sys
+from typing import Dict, List, Tuple
+
 import pandas as pd
+import streamlit as st
+from sqlalchemy import delete, select
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from auth import get_current_user
-from ui_components import render_sidebar
+from csv_parser import ASSET_EQUITY
 from database import SessionLocal
-from models import TickerMappings
-from sqlalchemy import select, delete
+from market_data_service import MarketDataService
+from models import BrokerageAccounts, PortfolioSnapshots, TickerMappings
+from ui_components import render_sidebar
 
 st.set_page_config(
     page_title="Settings",
     page_icon="⚙️",
-    layout="wide"
+    layout="wide",
 )
+
+BROKER_OPTIONS = ["Fidelity", "E-Trade", "Yahoo Finance", "Tastytrade"]
+
 
 def load_css():
     css_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "style.css")
@@ -26,15 +33,24 @@ def load_css():
         with open(css_path) as f:
             st.markdown(f"<style>{f.read()}</style>", unsafe_allow_html=True)
 
+
+def _suggest_yahoo_symbol(raw_symbol: str) -> str:
+    """Suggest a Yahoo Finance ticker when common broker formatting quirks appear (e.g., BRK/B -> BRK-B)."""
+    if "/" in raw_symbol:
+        return raw_symbol.replace("/", "-")
+    if "." in raw_symbol:
+        return raw_symbol.replace(".", "-")
+    return ""
+
+
 load_css()
 
 current_user = get_current_user()
 render_sidebar(current_user)
 
 st.title("⚙️ Settings")
-st.caption("Admin Controls & System Health")
+st.caption("Admin Controls, Unmapped Ticker Diagnostics & Global Symbol Mappings")
 
-# Admin check using role from user object
 is_admin = current_user and isinstance(current_user, dict) and current_user.get("role") == "admin"
 
 if not is_admin:
@@ -42,88 +58,180 @@ if not is_admin:
     st.info("Contact your administrator to request access.")
 else:
     st.success("✅ Admin Settings Unlocked")
-    
-    # Only Symbol Mappings tab - System Configuration tab removed
-    st.subheader("🔄 Symbol Translation Overrides")
-    st.info("Manage global symbol translation overrides (e.g., BRK/B → BRK-B)")
-    st.caption("Phase 1 Step 3: Build CRUD UI for ticker_mappings table")
-    
-    # Initialize session state for editing
-    if 'editing_mapping_id' not in st.session_state:
+
+    st.subheader("🔄 Global Symbol Translation Overrides")
+    st.markdown(
+        "**How Symbol Mappings Work:** Some brokers export symbols in a format Yahoo Finance does not recognize "
+        "(for example, Fidelity exports **`BRK/B`** while Yahoo Finance expects **`BRK-B`**).\n"
+        "- **Raw Symbol (Broker Format):** Enter the exact symbol from your brokerage CSV that is failing to return a live price.\n"
+        "- **Provider Symbol (Yahoo Finance):** Enter the valid ticker symbol found on `finance.yahoo.com` that returns live prices."
+    )
+
+    if "editing_mapping_id" not in st.session_state:
         st.session_state.editing_mapping_id = None
-    if 'show_add_form' not in st.session_state:
+    if "show_add_form" not in st.session_state:
         st.session_state.show_add_form = False
-    
-    # Database session
+    if "prefill_broker" not in st.session_state:
+        st.session_state.prefill_broker = "Fidelity"
+    if "prefill_raw_symbol" not in st.session_state:
+        st.session_state.prefill_raw_symbol = ""
+    if "prefill_provider_symbol" not in st.session_state:
+        st.session_state.prefill_provider_symbol = ""
+
     session = SessionLocal()
-    
     try:
-        # Fetch all mappings from database
+        # ==========================================================
+        # Section 1: Symbols Needing Mapping (Live Diagnostic Check)
+        # ==========================================================
+        diag_hdr, diag_btn_col = st.columns([4, 1])
+        with diag_hdr:
+            st.markdown("### ⚠️ Portfolio Symbols Needing Mapping")
+            st.caption(
+                "Checks all equity symbols currently held across user portfolios against Yahoo Finance "
+                "using your active mappings below."
+            )
+        with diag_btn_col:
+            force_recheck = st.button(
+                "🔄 Re-check Symbols",
+                use_container_width=True,
+                key="settings_recheck_symbols",
+            )
+
+        holdings_stmt = (
+            select(BrokerageAccounts.broker_name, PortfolioSnapshots.symbol)
+            .join(PortfolioSnapshots, BrokerageAccounts.id == PortfolioSnapshots.account_id)
+            .where(PortfolioSnapshots.asset_type == ASSET_EQUITY)
+            .distinct()
+        )
+        raw_holding_pairs = session.execute(holdings_stmt).fetchall()
+
+        # Group unique symbols by broker
+        symbols_by_broker: Dict[str, List[str]] = {}
+        for broker_name, sym in raw_holding_pairs:
+            b_clean = (broker_name or "Fidelity").strip()
+            s_clean = (sym or "").strip().upper()
+            if s_clean:
+                symbols_by_broker.setdefault(b_clean, [])
+                if s_clean not in symbols_by_broker[b_clean]:
+                    symbols_by_broker[b_clean].append(s_clean)
+
+        failing_symbols: List[Tuple[str, str, str, str]] = []
+        if symbols_by_broker:
+            market_service = MarketDataService(session)
+            with st.spinner("Checking portfolio symbols for missing live prices..."):
+                for broker_name, sym_list in symbols_by_broker.items():
+                    quotes = market_service.get_quotes(
+                        sym_list,
+                        broker_name=broker_name,
+                        force_refresh=force_recheck,
+                        auto_fetch_missing=True,
+                    )
+                    for sym in sorted(sym_list):
+                        q = quotes.get(sym)
+                        if q is None or not q.is_available:
+                            attempted = q.provider_symbol if q and q.provider_symbol else sym
+                            err_msg = q.error if q and q.error else "No valid price returned from Yahoo Finance"
+                            failing_symbols.append((broker_name, sym, attempted, err_msg))
+
+        if failing_symbols:
+            st.warning(
+                f"⚠️ **{len(failing_symbols)} symbol(s) currently failed to return a live Yahoo Finance price.** "
+                "Click **Map** on any row below to pre-fill the form — keep the **Portfolio Symbol** in "
+                "**Raw Symbol (Broker Format)** and enter the valid Yahoo Finance ticker in **Provider Symbol (Yahoo Finance)**."
+            )
+
+            h1, h2, h3, h4, h5 = st.columns([1.4, 1.8, 2.2, 2.8, 1.4])
+            h1.markdown("**Broker**")
+            h2.markdown("**Portfolio Symbol (Raw)**")
+            h3.markdown("**Currently Failing Lookup**")
+            h4.markdown("**Reason**")
+            h5.markdown("**Action**")
+
+            for broker_name, raw_sym, attempted_sym, err_msg in failing_symbols:
+                c1, c2, c3, c4, c5 = st.columns([1.4, 1.8, 2.2, 2.8, 1.4])
+                c1.write(broker_name)
+                c2.code(raw_sym, language=None)
+                if attempted_sym != raw_sym:
+                    c3.markdown(f"`{raw_sym}` → `{attempted_sym}` *(invalid)*")
+                else:
+                    c3.markdown(f"`{attempted_sym}` *(unmapped / invalid)*")
+                c4.caption(err_msg)
+                with c5:
+                    if st.button(
+                        f"➕ Map {raw_sym}",
+                        type="primary",
+                        use_container_width=True,
+                        key=f"quick_map_{broker_name}_{raw_sym}",
+                    ):
+                        st.session_state.editing_mapping_id = None
+                        st.session_state.show_add_form = True
+                        st.session_state.prefill_broker = (
+                            broker_name if broker_name in BROKER_OPTIONS else "Fidelity"
+                        )
+                        st.session_state.prefill_raw_symbol = raw_sym
+                        st.session_state.prefill_provider_symbol = _suggest_yahoo_symbol(raw_sym)
+                        st.rerun()
+        elif symbols_by_broker:
+            st.success("✅ All current portfolio equity symbols are resolving cleanly to live Yahoo Finance prices.")
+        else:
+            st.info("No equity holdings uploaded yet. Upload a portfolio CSV to run symbol mapping diagnostics.")
+
+        st.markdown("---")
+
+        # ==========================================================
+        # Section 2: Current Mappings CRUD Table
+        # ==========================================================
         stmt = select(TickerMappings).order_by(TickerMappings.broker_name, TickerMappings.raw_symbol)
         mappings = session.execute(stmt).scalars().all()
-        
-        # Display mappings in an editable table
+
         if mappings:
-            # Prepare data for display
-            mapping_data = []
-            for m in mappings:
-                mapping_data.append({
-                    'ID': m.id,
-                    'Broker': m.broker_name,
-                    'Raw Symbol': m.raw_symbol,
-                    'Provider Symbol': m.provider_symbol,
-                    'Status': 'Active'  # Could add status field later
-                })
-            
-            df = pd.DataFrame(mapping_data)
-            
-            # Display with action buttons
             st.markdown("### Current Mappings")
-            
-            # Use columns for each row with edit/delete buttons
-            for idx, row in df.iterrows():
-                col1, col2, col3, col4, col5, col6 = st.columns([2, 2, 2, 2, 1, 1])
-                
-                with col1:
-                    st.text(row['Broker'])
-                with col2:
-                    st.text(row['Raw Symbol'])
-                with col3:
-                    st.text(row['Provider Symbol'])
-                with col4:
-                    st.text(row['Status'])
+            ch1, ch2, ch3, ch4, ch5, ch6 = st.columns([2, 2, 2, 1.5, 1, 1])
+            ch1.markdown("**Broker**")
+            ch2.markdown("**Raw Symbol (Broker)**")
+            ch3.markdown("**Provider Symbol (Yahoo)**")
+            ch4.markdown("**Status**")
+            ch5.markdown("**Edit**")
+            ch6.markdown("**Delete**")
+
+            for m in mappings:
+                col1, col2, col3, col4, col5, col6 = st.columns([2, 2, 2, 1.5, 1, 1])
+                col1.text(m.broker_name)
+                col2.text(m.raw_symbol)
+                col3.text(m.provider_symbol)
+                col4.text("Active")
                 with col5:
-                    if st.button("✏️", key=f"edit_{row['ID']}", help="Edit mapping"):
-                        st.session_state.editing_mapping_id = row['ID']
+                    if st.button("✏️", key=f"edit_{m.id}", help="Edit mapping"):
+                        st.session_state.editing_mapping_id = m.id
+                        st.session_state.show_add_form = True
                         st.rerun()
                 with col6:
-                    if st.button("🗑️", key=f"delete_{row['ID']}", help="Delete mapping"):
-                        # Delete the mapping
+                    if st.button("🗑️", key=f"delete_{m.id}", help="Delete mapping"):
                         try:
-                            del_stmt = delete(TickerMappings).where(TickerMappings.id == row['ID'])
-                            session.execute(del_stmt)
+                            session.execute(delete(TickerMappings).where(TickerMappings.id == m.id))
                             session.commit()
-                            st.success(f"Deleted mapping: {row['Raw Symbol']} → {row['Provider Symbol']}")
+                            st.success(f"Deleted mapping: {m.raw_symbol} → {m.provider_symbol}")
                             st.rerun()
                         except Exception as e:
                             session.rollback()
                             st.error(f"Error deleting mapping: {str(e)}")
-            
+
             st.markdown("---")
         else:
-            st.info("No symbol mappings configured yet. Add your first mapping below.")
-        
-        # Add New Mapping Form
-        if st.session_state.show_add_form or st.session_state.editing_mapping_id is None:
+            st.info("No symbol mappings configured yet. Click **➕ Add New Mapping** below or **Map** on a failing symbol above.")
+
+        if not st.session_state.show_add_form and st.session_state.editing_mapping_id is None:
             if st.button("➕ Add New Mapping", type="secondary", key="show_add_form_btn"):
                 st.session_state.show_add_form = True
                 st.session_state.editing_mapping_id = None
+                st.session_state.prefill_broker = "Fidelity"
+                st.session_state.prefill_raw_symbol = ""
+                st.session_state.prefill_provider_symbol = ""
                 st.rerun()
-        
-        # Edit Form (shows when editing_mapping_id is set)
+
+        edit_mapping = None
         if st.session_state.editing_mapping_id is not None:
             st.session_state.show_add_form = True
-            # Fetch the mapping to edit
             edit_mapping = session.get(TickerMappings, st.session_state.editing_mapping_id)
             if edit_mapping:
                 st.markdown(f"### ✏️ Edit Mapping (ID: {edit_mapping.id})")
@@ -133,81 +241,101 @@ else:
                 st.rerun()
         elif st.session_state.show_add_form:
             st.markdown("### ➕ Add New Mapping")
-        
-        # Show form if adding or editing
+
         if st.session_state.show_add_form:
+            default_broker = (
+                edit_mapping.broker_name
+                if edit_mapping is not None
+                else st.session_state.prefill_broker
+            )
+            broker_idx = BROKER_OPTIONS.index(default_broker) if default_broker in BROKER_OPTIONS else 0
+            default_raw = (
+                edit_mapping.raw_symbol
+                if edit_mapping is not None
+                else st.session_state.prefill_raw_symbol
+            )
+            default_provider = (
+                edit_mapping.provider_symbol
+                if edit_mapping is not None
+                else st.session_state.prefill_provider_symbol
+            )
+
+            st.info(
+                "Enter the **failing symbol from your broker CSV** under **Raw Symbol (Broker Format)**, "
+                "and enter the **valid Yahoo Finance ticker** (from `finance.yahoo.com`) under **Provider Symbol (Yahoo Finance)**."
+            )
+
             with st.form("mapping_form", clear_on_submit=False):
                 col1, col2 = st.columns(2)
                 with col1:
                     broker = st.selectbox(
-                        "Broker", 
-                        ["E-Trade", "Fidelity", "Yahoo Finance", "Tastytrade"],
-                        index=0,
-                        key="form_broker"
+                        "Broker",
+                        BROKER_OPTIONS,
+                        index=broker_idx,
+                        key="form_broker",
                     )
                     raw_symbol = st.text_input(
-                        "Raw Symbol (Broker Format)", 
+                        "Raw Symbol (Broker Format — Failing Portfolio Symbol)",
                         placeholder="e.g., BRK/B",
-                        value=edit_mapping.raw_symbol if st.session_state.editing_mapping_id else "",
-                        key="form_raw_symbol"
+                        value=default_raw,
+                        key="form_raw_symbol",
                     )
                 with col2:
                     provider_symbol = st.text_input(
-                        "Provider Symbol (Standard)", 
+                        "Provider Symbol (Yahoo Finance — Valid Lookup Ticker)",
                         placeholder="e.g., BRK-B",
-                        value=edit_mapping.provider_symbol if st.session_state.editing_mapping_id else "",
-                        key="form_provider_symbol"
+                        value=default_provider,
+                        key="form_provider_symbol",
                     )
-                
+
                 col_save, col_cancel = st.columns(2)
                 with col_save:
                     submitted = st.form_submit_button(
-                        "Update Mapping" if st.session_state.editing_mapping_id else "Add Mapping", 
-                        type="primary"
+                        "Update Mapping" if edit_mapping is not None else "Save Mapping",
+                        type="primary",
                     )
                 with col_cancel:
                     cancelled = st.form_submit_button("Cancel", type="secondary")
-                
+
                 if submitted:
-                    if not broker or not raw_symbol or not provider_symbol:
-                        st.error("All fields are required")
+                    clean_raw = (raw_symbol or "").strip().upper()
+                    clean_prov = (provider_symbol or "").strip().upper()
+                    if not broker or not clean_raw or not clean_prov:
+                        st.error("Broker, Raw Symbol, and Provider Symbol are all required.")
                     else:
                         try:
-                            if st.session_state.editing_mapping_id:
-                                # Update existing
-                                mapping = session.get(TickerMappings, st.session_state.editing_mapping_id)
-                                if mapping:
-                                    mapping.broker_name = broker
-                                    mapping.raw_symbol = raw_symbol
-                                    mapping.provider_symbol = provider_symbol
-                                    session.commit()
-                                    st.success(f"Updated mapping: {raw_symbol} → {provider_symbol}")
-                                else:
-                                    st.error("Mapping not found")
+                            if edit_mapping is not None:
+                                edit_mapping.broker_name = broker
+                                edit_mapping.raw_symbol = clean_raw
+                                edit_mapping.provider_symbol = clean_prov
+                                session.commit()
+                                st.success(f"Updated mapping: {clean_raw} → {clean_prov}")
                             else:
-                                # Create new
                                 new_mapping = TickerMappings(
                                     broker_name=broker,
-                                    raw_symbol=raw_symbol,
-                                    provider_symbol=provider_symbol
+                                    raw_symbol=clean_raw,
+                                    provider_symbol=clean_prov,
                                 )
                                 session.add(new_mapping)
                                 session.commit()
-                                st.success(f"Added mapping: {raw_symbol} → {provider_symbol}")
-                            
-                            # Reset form state
+                                st.success(f"Added mapping: {clean_raw} → {clean_prov}")
+
                             st.session_state.show_add_form = False
                             st.session_state.editing_mapping_id = None
+                            st.session_state.prefill_raw_symbol = ""
+                            st.session_state.prefill_provider_symbol = ""
                             st.rerun()
                         except Exception as e:
                             session.rollback()
                             st.error(f"Error saving mapping: {str(e)}")
-                
+
                 if cancelled:
                     st.session_state.show_add_form = False
                     st.session_state.editing_mapping_id = None
+                    st.session_state.prefill_raw_symbol = ""
+                    st.session_state.prefill_provider_symbol = ""
                     st.rerun()
-    
+
     finally:
         session.close()
 

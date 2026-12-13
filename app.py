@@ -90,15 +90,15 @@ try:
         with col:
             render_price_metric(sym, anchor_quotes.get(sym))
 
-    # Quick On-Demand Symbol Lookup (verifies Live Price + Full Seeking Alpha Ratings Breakdown)
+    # Quick On-Demand Symbol Lookup (uses global TickerMappings automatically)
     st.markdown("---")
     st.subheader("🔎 On-Demand Symbol Price & Ratings Check")
     st.caption(
-        f"Test any ticker or broker symbol mapping (e.g., Fidelity `BRK/B` → `BRK-B` / `BRK.B`). "
+        f"Enter any ticker symbol (automatically checks global Symbol Mappings). "
         f"Displays live price + Seeking Alpha ratings (fail-closed after {QUANT_RATING_MAX_AGE_DAYS} days)."
     )
 
-    lookup_col1, lookup_col2, lookup_col3 = st.columns([2, 2, 1])
+    lookup_col1, lookup_col2 = st.columns([3.5, 1])
     with lookup_col1:
         lookup_symbol = st.text_input(
             "Symbol",
@@ -106,13 +106,6 @@ try:
             key="dashboard_lookup_symbol",
         )
     with lookup_col2:
-        lookup_broker = st.selectbox(
-            "Broker Mapping Context",
-            ["Yahoo Finance", "Fidelity", "E-Trade", "Tastytrade"],
-            index=0,
-            key="dashboard_lookup_broker",
-        )
-    with lookup_col3:
         st.write("")
         st.write("")
         lookup_clicked = st.button(
@@ -129,21 +122,33 @@ try:
             with st.spinner(f"Fetching live quote and Seeking Alpha ratings for {cleaned}..."):
                 st.session_state["dashboard_last_lookup"] = market_service.get_quote(
                     cleaned,
-                    broker_name=lookup_broker,
+                    broker_name=None,
                     force_refresh=True,
                 )
-                st.session_state["dashboard_last_lookup_broker"] = lookup_broker
 
     last_lookup = st.session_state.get("dashboard_last_lookup")
     if last_lookup is not None:
         render_price_metric(f"Live Quote: {last_lookup.raw_symbol}", last_lookup)
+        if not last_lookup.is_available:
+            st.warning(
+                f"⚠️ Could not fetch a live Yahoo Finance price for **`{last_lookup.raw_symbol}`** "
+                f"(looked up as **`{last_lookup.provider_symbol}`**). "
+                "If this symbol uses a broker-specific format, add or update its translation in **Settings → Symbol Mappings**."
+            )
+            st.page_link("pages/5_Settings.py", label="Fix in Settings → Symbol Mappings", icon="⚙️")
         st.markdown("#### ⭐ Seeking Alpha Ratings Breakdown")
-        last_broker = st.session_state.get("dashboard_last_lookup_broker", "Yahoo Finance")
         rating_res = quant_service.get_rating(
             last_lookup.raw_symbol,
-            broker_name=last_broker,
+            broker_name=None,
         )
         render_quant_rating_breakdown(rating_res)
+        if st.button(
+            f"🔎 Open Full Stock Detail for {last_lookup.raw_symbol} →",
+            key="dashboard_open_stock_detail",
+        ):
+            st.session_state["selected_detail_symbol"] = last_lookup.raw_symbol
+            st.query_params["symbol"] = last_lookup.raw_symbol
+            st.switch_page("pages/6_Stock_Detail.py")
 except Exception as exc:
     st.error(f"Error loading live market data: {exc}")
 finally:

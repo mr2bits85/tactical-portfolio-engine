@@ -167,7 +167,9 @@ class MarketDataService:
         Lookup priority for each normalized symbol:
         1. Exact `(broker_name, raw_symbol)` match when `broker_name` is provided.
         2. Fallback `('Yahoo Finance', raw_symbol)` match.
-        3. Normalized `raw_symbol` unchanged.
+        3. When `broker_name` is None (broker-agnostic lookup), any matching `raw_symbol`
+           in `ticker_mappings`.
+        4. Normalized `raw_symbol` unchanged.
         """
         normalized: List[str] = []
         seen = set()
@@ -182,18 +184,23 @@ class MarketDataService:
         if not normalized:
             return {}
 
-        broker_candidates = [YAHOO_FINANCE_BROKER]
-        if broker_name and broker_name != YAHOO_FINANCE_BROKER:
-            broker_candidates.insert(0, broker_name)
-
         broker_map: Dict[str, str] = {}
         yahoo_map: Dict[str, str] = {}
+        any_broker_map: Dict[str, str] = {}
 
         try:
-            stmt = select(TickerMappings).where(
-                func.upper(TickerMappings.raw_symbol).in_(normalized),
-                TickerMappings.broker_name.in_(broker_candidates),
-            )
+            if broker_name:
+                broker_candidates = [YAHOO_FINANCE_BROKER]
+                if broker_name != YAHOO_FINANCE_BROKER:
+                    broker_candidates.insert(0, broker_name)
+                stmt = select(TickerMappings).where(
+                    func.upper(TickerMappings.raw_symbol).in_(normalized),
+                    TickerMappings.broker_name.in_(broker_candidates),
+                )
+            else:
+                stmt = select(TickerMappings).where(
+                    func.upper(TickerMappings.raw_symbol).in_(normalized),
+                )
             rows = self.session.execute(stmt).scalars().all()
             for row in rows:
                 raw_key = row.raw_symbol.strip().upper()
@@ -204,12 +211,19 @@ class MarketDataService:
                     broker_map[raw_key] = provider_val
                 elif row.broker_name == YAHOO_FINANCE_BROKER:
                     yahoo_map[raw_key] = provider_val
+                elif raw_key not in any_broker_map:
+                    any_broker_map[raw_key] = provider_val
         except Exception as exc:
             logger.warning(f"Failed to query TickerMappings (falling back to raw symbols): {exc}")
 
         resolved: Dict[str, str] = {}
         for raw in normalized:
-            resolved[raw] = broker_map.get(raw) or yahoo_map.get(raw) or raw
+            resolved[raw] = (
+                broker_map.get(raw)
+                or yahoo_map.get(raw)
+                or (any_broker_map.get(raw) if broker_name is None else None)
+                or raw
+            )
         return resolved
 
     def resolve_symbol(self, symbol: str, broker_name: Optional[str] = None) -> str:

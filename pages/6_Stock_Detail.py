@@ -1,0 +1,532 @@
+"""
+Tactical Portfolio Engine - Stock Detail Page
+Full single-symbol research & inspection view:
+- Live fail-closed price (ET) & per-account position breakdown (if held)
+- All Seeking Alpha ratings (Quant w/ pastel badge, SA Analysts, Wall Street, Quant Ranking)
+- Interactive 1-year Price & Moving Averages chart (Altair, toggleable 20 EMA / 50 / 100 / 200 SMA)
+- Complete calculated technicals used by the engine (MACD, RSI, ATR, ADX, SMAs, 52W High, Falling Knife)
+- Per-user personal Notes persisted in user_ticker_settings.notes
+"""
+import html
+import os
+import sys
+from typing import List, Optional
+
+import altair as alt
+import pandas as pd
+import streamlit as st
+from sqlalchemy import select
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from auth import get_current_user, get_or_create_user_record
+from csv_parser import ASSET_EQUITY
+from database import SessionLocal
+from market_data_service import DEFAULT_MAX_AGE_MINUTES, MarketDataService
+from models import BrokerageAccounts, PortfolioSnapshots
+from portfolio_strategy_service import (
+    ASSIGNABLE_BUCKETS,
+    BUCKET_MOMENTUM,
+    BUCKET_UNASSIGNED,
+    PortfolioStrategyService,
+    classify_quant_rating,
+    compute_stock_technicals,
+)
+from quant_ratings_service import QUANT_RATING_MAX_AGE_DAYS, QuantRatingsService
+from ui_components import (
+    format_et_timestamp,
+    format_market_value_cell,
+    format_price_cell,
+    render_price_metric,
+    render_quant_rating_breakdown,
+    render_sidebar,
+)
+
+st.set_page_config(
+    page_title="Tactical Portfolio Engine - Stock Detail",
+    page_icon="🔎",
+    layout="wide",
+)
+
+MA_OPTIONS = ["20-Day EMA", "50-Day SMA", "100-Day SMA", "200-Day SMA"]
+
+
+def load_css():
+    css_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "style.css")
+    if os.path.exists(css_path):
+        with open(css_path) as f:
+            st.markdown(f"<style>{f.read()}</style>", unsafe_allow_html=True)
+
+
+def _fmt_currency(value: Optional[float]) -> str:
+    if value is None or pd.isna(value):
+        return "—"
+    return f"${float(value):,.2f}"
+
+
+def _fmt_num(value: Optional[float], decimals: int = 2, suffix: str = "") -> str:
+    if value is None or pd.isna(value):
+        return "—"
+    return f"{float(value):,.{decimals}f}{suffix}"
+
+
+def _fmt_qty(value: Optional[float]) -> str:
+    if value is None or pd.isna(value):
+        return "—"
+    num = float(value)
+    if num.is_integer():
+        return f"{int(num):,}"
+    return f"{num:,.4f}".rstrip("0").rstrip(".")
+
+
+def _build_stock_price_ma_chart(
+    symbol: str,
+    ohlcv_df: pd.DataFrame,
+    selected_mas: List[str],
+) -> alt.LayerChart:
+    """Build an interactive 1-year Price + toggleable Moving Averages Altair chart."""
+    df = ohlcv_df.copy()
+    if isinstance(df.columns, pd.MultiIndex):
+        level0 = [str(c[0]) for c in df.columns]
+        if "Close" in level0:
+            df.columns = [str(c[0]) for c in df.columns]
+        else:
+            df.columns = [str(c[-1]) for c in df.columns]
+
+    close = pd.to_numeric(df["Close"], errors="coerce").dropna().sort_index()
+    chart_df = pd.DataFrame({"Close": close})
+    chart_df["20-Day EMA"] = close.ewm(span=20, adjust=False).mean()
+    if len(close) >= 50:
+        chart_df["50-Day SMA"] = close.rolling(50).mean()
+    if len(close) >= 100:
+        chart_df["100-Day SMA"] = close.rolling(100).mean()
+    if len(close) >= 200:
+        chart_df["200-Day SMA"] = close.rolling(200).mean()
+
+    one_year = chart_df.tail(252).copy()
+    one_year["Date"] = pd.to_datetime(one_year.index)
+    one_year = one_year.reset_index(drop=True)
+
+    active_cols = ["Close"] + [m for m in selected_mas if m in one_year.columns]
+    melted = one_year[["Date"] + active_cols].melt(
+        id_vars="Date",
+        var_name="Series",
+        value_name="Price",
+    ).dropna(subset=["Price"])
+
+    rename_map = {"Close": f"{symbol} Close"}
+    melted["Series"] = melted["Series"].replace(rename_map)
+
+    palette = {
+        f"{symbol} Close": "#1f77b4",
+        "20-Day EMA": "#10b981",
+        "50-Day SMA": "#ff7f0e",
+        "100-Day SMA": "#8b5cf6",
+        "200-Day SMA": "#dc2626",
+    }
+    domain = [rename_map.get(c, c) for c in active_cols]
+    color_scale = alt.Scale(domain=domain, range=[palette[d] for d in domain])
+
+    x_zoom = alt.selection_interval(name="detail_x_zoom", bind="scales", encodings=["x"])
+    nearest = alt.selection_point(
+        name="detail_hover",
+        nearest=True,
+        on="pointerover",
+        fields=["Date"],
+        empty=False,
+    )
+
+    tooltips = [
+        alt.Tooltip("Date:T", title="Date", format="%Y-%m-%d"),
+        alt.Tooltip("Close:Q", title=f"{symbol} Close", format="$,.2f"),
+    ]
+    for m in selected_mas:
+        if m in one_year.columns:
+            tooltips.append(alt.Tooltip(f"{m}:Q", title=m, format="$,.2f"))
+
+    lines = (
+        alt.Chart(melted)
+        .mark_line(strokeWidth=2)
+        .encode(
+            x=alt.X("Date:T", title="Date"),
+            y=alt.Y("Price:Q", title="Price ($)", scale=alt.Scale(zero=False)),
+            color=alt.Color("Series:N", scale=color_scale, legend=alt.Legend(orient="top", title=None)),
+        )
+    )
+    selector = (
+        alt.Chart(one_year)
+        .mark_rule(opacity=0)
+        .encode(x="Date:T", tooltip=tooltips)
+        .add_params(nearest, x_zoom)
+    )
+    hover_rule = (
+        alt.Chart(one_year)
+        .mark_rule(color="#888888", strokeDash=[3, 3], strokeWidth=1)
+        .encode(x="Date:T")
+        .transform_filter(nearest)
+    )
+    hover_points = (
+        alt.Chart(melted)
+        .mark_point(filled=True, size=55)
+        .encode(
+            x="Date:T",
+            y=alt.Y("Price:Q", scale=alt.Scale(zero=False)),
+            color=alt.Color("Series:N", scale=color_scale, legend=None),
+        )
+        .transform_filter(nearest)
+    )
+
+    return (lines + selector + hover_rule + hover_points).properties(height=360)
+
+
+load_css()
+current_user = get_current_user()
+render_sidebar(current_user)
+
+if not current_user or not isinstance(current_user, dict) or not current_user.get("email"):
+    st.error("Unable to identify the current user. Set DEV_USER_EMAIL in .streamlit/secrets.toml for local testing.")
+    st.stop()
+
+# One-shot flash messages
+detail_flash = st.session_state.pop("stock_detail_flash", None)
+if detail_flash:
+    st.success(detail_flash)
+
+session = SessionLocal()
+try:
+    current_user_id = current_user.get("id")
+    if current_user_id is None:
+        user_record = get_or_create_user_record(session, current_user["email"])
+        current_user_id = user_record.id
+
+    # Fetch user's held equity symbols for quick switching
+    held_stmt = (
+        select(PortfolioSnapshots.symbol)
+        .join(BrokerageAccounts, BrokerageAccounts.id == PortfolioSnapshots.account_id)
+        .where(
+            BrokerageAccounts.user_id == current_user_id,
+            PortfolioSnapshots.asset_type == ASSET_EQUITY,
+        )
+        .distinct()
+        .order_by(PortfolioSnapshots.symbol)
+    )
+    held_symbols = [
+        (s or "").strip().upper()
+        for s in session.execute(held_stmt).scalars().all()
+        if s and str(s).strip()
+    ]
+
+    # Resolve target symbol from URL query param, session state, or default
+    qp_sym = st.query_params.get("symbol")
+    if isinstance(qp_sym, list):
+        qp_sym = qp_sym[0] if qp_sym else None
+    initial_sym = (
+        (qp_sym or "").strip().upper()
+        or (st.session_state.get("selected_detail_symbol") or "").strip().upper()
+        or (held_symbols[0] if held_symbols else "AMD")
+    )
+
+    # Top Navigation & Symbol Search Bar
+    top_c1, top_c2, top_c3, top_c4 = st.columns([2.4, 1.5, 1.1, 1.1])
+    with top_c1:
+        st.title(f"🔎 Stock Detail: {initial_sym}")
+        st.caption(
+            f"Live prices expire after {DEFAULT_MAX_AGE_MINUTES} min; Quant Ratings expire after {QUANT_RATING_MAX_AGE_DAYS} days (both fail closed)."
+        )
+    with top_c2:
+        st.write("")
+        typed_sym = st.text_input(
+            "Jump to Symbol",
+            value=initial_sym,
+            placeholder="e.g., AMD, AVGO, SPY",
+            label_visibility="collapsed",
+            key="stock_detail_symbol_input",
+        )
+    with top_c3:
+        st.write("")
+        if st.button("🔍 Load", type="primary", use_container_width=True, key="stock_detail_load_btn"):
+            cleaned = (typed_sym or "").strip().upper()
+            if cleaned:
+                st.session_state["selected_detail_symbol"] = cleaned
+                st.query_params["symbol"] = cleaned
+                st.rerun()
+    with top_c4:
+        st.write("")
+        force_refresh = st.button(
+            "🔄 Refresh",
+            use_container_width=True,
+            key="stock_detail_refresh_btn",
+        )
+
+    # Quick-pick bar for owned holdings + Back to Portfolio link
+    nav_c1, nav_c2 = st.columns([4, 1])
+    with nav_c1:
+        if held_symbols:
+            quick_idx = held_symbols.index(initial_sym) if initial_sym in held_symbols else None
+            picked_held = st.selectbox(
+                "Or pick one of your holdings:",
+                options=held_symbols,
+                index=quick_idx,
+                placeholder="Select from your portfolio...",
+                key="stock_detail_held_picker",
+            )
+            if picked_held and picked_held != initial_sym:
+                st.session_state["selected_detail_symbol"] = picked_held
+                st.query_params["symbol"] = picked_held
+                st.rerun()
+    with nav_c2:
+        st.write("")
+        st.page_link("pages/1_Portfolio.py", label="← Back to Portfolio", use_container_width=True)
+
+    symbol = initial_sym
+    st.session_state["selected_detail_symbol"] = symbol
+
+    market_service = MarketDataService(session)
+    quant_service = QuantRatingsService(session)
+    strategy_service = PortfolioStrategyService(session)
+
+    with st.spinner(f"Loading live quote, Seeking Alpha ratings, and 2-year daily history for {symbol}..."):
+        quote = market_service.get_quote(
+            symbol,
+            broker_name=None,
+            force_refresh=force_refresh,
+            auto_fetch_missing=True,
+        )
+        hist_res = market_service.get_historical_data(
+            symbol,
+            period="2y",
+            interval="1d",
+            broker_name=None,
+        )
+        quant_res = quant_service.get_rating(symbol, broker_name=None)
+
+    live_price = quote.price if (quote is not None and quote.is_available) else None
+    tech = compute_stock_technicals(
+        symbol=symbol,
+        ohlcv_df=hist_res.data if (hist_res and hist_res.is_available) else None,
+        fetched_at=hist_res.fetched_at if hist_res else None,
+        live_price=live_price,
+    )
+
+    user_categories = strategy_service.get_user_categories(current_user_id)
+    current_bucket = user_categories.get(symbol, BUCKET_UNASSIGNED)
+
+    # ==========================================================
+    # Section 1: Live Quote, Bucket Selector & Seeking Alpha Ratings
+    # ==========================================================
+    st.markdown("---")
+    hdr_left, hdr_right = st.columns([1.4, 2.6])
+
+    with hdr_left:
+        render_price_metric(f"{symbol} Live Price", quote)
+        if quote is None or not quote.is_available:
+            st.warning(
+                f"⚠️ Live quote failed for **`{symbol}`** (looked up as **`{quote.provider_symbol if quote else symbol}`**). "
+                "Check **Settings → Symbol Mappings** if this ticker needs a Yahoo Finance translation."
+            )
+            st.page_link("pages/5_Settings.py", label="Fix in Settings → Symbol Mappings", icon="⚙️")
+
+        b_idx = list(ASSIGNABLE_BUCKETS).index(current_bucket) if current_bucket in ASSIGNABLE_BUCKETS else 0
+        new_bucket = st.selectbox(
+            "Portfolio Bucket",
+            options=list(ASSIGNABLE_BUCKETS),
+            index=b_idx,
+            key=f"detail_bucket_select_{symbol}",
+        )
+        if new_bucket != current_bucket:
+            strategy_service.set_user_category(current_user_id, symbol, new_bucket)
+            st.session_state["stock_detail_flash"] = f"Updated **{symbol}** bucket → **{new_bucket}**."
+            st.rerun()
+
+    with hdr_right:
+        q_cls, q_text = classify_quant_rating(quant_res)
+        st.markdown(
+            f'<h4>⭐ Seeking Alpha Ratings &nbsp;'
+            f'<span class="action-badge {q_cls}">{html.escape(q_text)}</span></h4>',
+            unsafe_allow_html=True,
+        )
+        render_quant_rating_breakdown(quant_res)
+
+    # ==========================================================
+    # Section 2: Your Position Summary (Per-Account Breakdown if Owned)
+    # ==========================================================
+    pos_stmt = (
+        select(
+            BrokerageAccounts.account_number,
+            PortfolioSnapshots.description,
+            PortfolioSnapshots.total_quantity,
+            PortfolioSnapshots.avg_cost,
+            PortfolioSnapshots.basis,
+            PortfolioSnapshots.earnings_date,
+            PortfolioSnapshots.div_ex_date,
+            PortfolioSnapshots.snapshot_at,
+        )
+        .join(PortfolioSnapshots, BrokerageAccounts.id == PortfolioSnapshots.account_id)
+        .where(
+            BrokerageAccounts.user_id == current_user_id,
+            PortfolioSnapshots.symbol == symbol,
+            PortfolioSnapshots.asset_type == ASSET_EQUITY,
+        )
+        .order_by(BrokerageAccounts.account_number)
+    )
+    pos_rows = session.execute(pos_stmt).fetchall()
+
+    if pos_rows:
+        st.markdown("---")
+        st.subheader("💼 Your Position Across Accounts")
+        total_shares = sum(float(r.total_quantity or 0.0) for r in pos_rows)
+        basis_vals = [float(r.basis) for r in pos_rows if r.basis is not None]
+        total_basis = sum(basis_vals) if basis_vals else None
+        w_avg_cost = (total_basis / total_shares) if (total_basis is not None and total_shares > 0) else None
+
+        p1, p2, p3, p4 = st.columns(4)
+        p1.metric("Total Shares", _fmt_qty(total_shares))
+        p2.metric("Weighted Avg Cost", _fmt_currency(w_avg_cost))
+        p3.metric("Live Market Value", format_market_value_cell(total_shares, quote))
+        if live_price is not None and total_basis is not None:
+            pl_amt = (total_shares * live_price) - total_basis
+            pl_pct = (pl_amt / total_basis) * 100.0 if total_basis != 0 else 0.0
+            p4.metric("Total Unrealized P/L", f"${pl_amt:+,.2f}", delta=f"{pl_pct:+.2f}%")
+        else:
+            p4.metric("Total Unrealized P/L", "Unavailable")
+
+        acct_table = []
+        for r in pos_rows:
+            qty = float(r.total_quantity or 0.0)
+            mv_str = format_market_value_cell(qty, quote)
+            pl_str = "Unavailable"
+            if live_price is not None and r.basis is not None:
+                pl = (qty * live_price) - float(r.basis)
+                pl_p = (pl / float(r.basis)) * 100.0 if float(r.basis) != 0 else 0.0
+                pl_str = f"${pl:+,.2f} ({pl_p:+.2f}%)"
+            acct_table.append(
+                {
+                    "Account": r.account_number,
+                    "Shares": _fmt_qty(qty),
+                    "Avg Cost": _fmt_currency(r.avg_cost),
+                    "Basis": _fmt_currency(r.basis),
+                    "Live Market Value": mv_str,
+                    "Unrealized P/L": pl_str,
+                    "Earnings Date": r.earnings_date or "—",
+                    "Div Ex-Date": r.div_ex_date or "—",
+                }
+            )
+        st.dataframe(pd.DataFrame(acct_table), use_container_width=True, hide_index=True)
+
+    # ==========================================================
+    # Section 3: Interactive 1-Year Price & Moving Averages Chart
+    # ==========================================================
+    st.markdown("---")
+    st.subheader(f"📉 {symbol} 1-Year Price & Moving Averages")
+    if hist_res and hist_res.is_available and hist_res.data is not None and not hist_res.data.empty:
+        default_mas = (
+            ["20-Day EMA", "50-Day SMA"]
+            if current_bucket == BUCKET_MOMENTUM
+            else ["50-Day SMA", "200-Day SMA"]
+        )
+        selected_mas = st.multiselect(
+            "Moving Averages Overlay",
+            options=MA_OPTIONS,
+            default=default_mas,
+            key=f"detail_ma_select_{symbol}",
+        )
+        st.altair_chart(
+            _build_stock_price_ma_chart(symbol, hist_res.data, selected_mas),
+            use_container_width=True,
+        )
+        st.caption(
+            f"Scroll to zoom, drag to pan, hover any date for values. "
+            f"Daily bars as of **{tech.latest_bar_date or 'N/A'}** "
+            f"(fetched {format_et_timestamp(hist_res.fetched_at)})."
+        )
+    else:
+        st.warning(
+            f"⚠️ Historical price chart unavailable for **{symbol}** "
+            f"({hist_res.error if hist_res else 'No data returned'})."
+        )
+
+    # ==========================================================
+    # Section 4: Full Calculated Technical Indicators
+    # ==========================================================
+    st.markdown("---")
+    st.subheader("🧮 Calculated Technical Indicators")
+    if tech.is_available:
+        t_col1, t_col2, t_col3 = st.columns(3)
+
+        with t_col1:
+            with st.container(border=True):
+                st.markdown("#### Trend & Moving Averages")
+                st.write(f"**Trend Classification:** {tech.trend_label}")
+                st.write(f"**Falling Knife Filter:** {'🔪 Active (Buy Suppressed)' if tech.is_falling_knife else '✅ Clear'}")
+                st.write(f"**20-Day EMA:** {_fmt_currency(tech.ema_20)}")
+                slope_txt = (
+                    f" ({tech.sma_50_slope_pct:+.2f}% / 10d)"
+                    if tech.sma_50_slope_pct is not None
+                    else ""
+                )
+                st.write(f"**50-Day SMA:** {_fmt_currency(tech.sma_50)}{slope_txt}")
+                st.write(f"**100-Day SMA:** {_fmt_currency(tech.sma_100)}")
+                st.write(f"**200-Day SMA:** {_fmt_currency(tech.sma_200)}")
+
+        with t_col2:
+            with st.container(border=True):
+                st.markdown("#### Momentum & Oscillators")
+                st.write(f"**RSI (14-Day Wilder):** {_fmt_num(tech.rsi_14, 1)}")
+                macd_state = "—"
+                if tech.macd_line is not None and tech.macd_signal is not None:
+                    macd_state = "🟢 Bullish" if tech.macd_line >= tech.macd_signal else "🔴 Bearish"
+                st.write(f"**MACD Status:** {macd_state}")
+                st.write(f"**MACD Line (12/26):** {_fmt_num(tech.macd_line, 3)}")
+                st.write(f"**MACD Signal (9):** {_fmt_num(tech.macd_signal, 3)}")
+                st.write(f"**ADX (14-Day Wilder):** {_fmt_num(tech.adx_14, 1)}")
+                st.write(f"**+DI / -DI:** {_fmt_num(tech.plus_di, 1)} / {_fmt_num(tech.minus_di, 1)}")
+
+        with t_col3:
+            with st.container(border=True):
+                st.markdown("#### Volatility & Range Levels")
+                atr_pct = (
+                    (tech.atr_14 / live_price) * 100.0
+                    if (tech.atr_14 is not None and live_price is not None and live_price > 0)
+                    else None
+                )
+                atr_pct_str = f" ({atr_pct:.2f}% of price)" if atr_pct is not None else ""
+                st.write(f"**ATR (14-Day Wilder):** {_fmt_currency(tech.atr_14)}{atr_pct_str}")
+                dd_str = ""
+                if tech.high_52 is not None and live_price is not None and tech.high_52 > 0:
+                    dd = ((live_price - tech.high_52) / tech.high_52) * 100.0
+                    dd_str = f" ({dd:+.2f}%)"
+                st.write(f"**52-Week High:** {_fmt_currency(tech.high_52)}{dd_str}")
+                st.write(f"**10-Day Swing Low:** {_fmt_currency(tech.low_10)}")
+                st.write(f"**Daily Bars Analyzed:** {tech.bar_count:,}")
+                st.write(f"**Latest Daily Bar:** {tech.latest_bar_date or '—'}")
+    else:
+        st.info(f"Calculated technical indicators unavailable: {tech.error or 'Insufficient history'}")
+
+    # ==========================================================
+    # Section 5: Personal Notes (Per-User, Persisted in Cloud SQL)
+    # ==========================================================
+    st.markdown("---")
+    st.subheader(f"📝 Personal Notes for {symbol}")
+    st.caption("Private to your user account — saved in Cloud SQL (`user_ticker_settings.notes`).")
+
+    existing_notes = strategy_service.get_user_ticker_notes(current_user_id, symbol)
+    with st.form(f"stock_notes_form_{symbol}", clear_on_submit=False):
+        notes_input = st.text_area(
+            f"Notes for {symbol}",
+            value=existing_notes,
+            height=150,
+            placeholder="Record your investment thesis, earnings catalysts, entry targets, or reasons for holding...",
+            label_visibility="collapsed",
+        )
+        if st.form_submit_button("💾 Save Notes", type="primary"):
+            strategy_service.set_user_ticker_notes(current_user_id, symbol, notes_input)
+            st.session_state["stock_detail_flash"] = f"✅ Saved personal notes for **{symbol}**."
+            st.rerun()
+
+except Exception as exc:
+    st.error(f"An error occurred loading Stock Detail: {exc}")
+finally:
+    session.close()
+
+st.markdown("---")
+st.caption("Tactical Portfolio Engine v1.0.0")
