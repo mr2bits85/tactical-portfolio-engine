@@ -7,6 +7,7 @@ Full single-symbol research & inspection view:
 - Complete calculated technicals used by the engine (MACD, RSI, ATR, ADX, SMAs, 52W High, Falling Knife)
 - Per-user personal Notes persisted in user_ticker_settings.notes
 """
+from datetime import datetime, timezone
 import html
 import os
 import sys
@@ -22,15 +23,24 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from auth import get_current_user, get_or_create_user_record
 from csv_parser import ASSET_EQUITY
 from database import SessionLocal
-from market_data_service import DEFAULT_MAX_AGE_MINUTES, MarketDataService
+from market_data_service import DEFAULT_MAX_AGE_MINUTES, EASTERN_TZ, MarketDataService
 from models import BrokerageAccounts, PortfolioSnapshots
 from portfolio_strategy_service import (
     ASSIGNABLE_BUCKETS,
+    BUCKET_CORE,
     BUCKET_MOMENTUM,
     BUCKET_UNASSIGNED,
+    CONVICTION_LABELS,
+    CONVICTION_MAX_AGE_DAYS,
+    QUALITY_STRONG,
+    QUALITY_WEAK,
+    MarketRegimeSnapshot,
     PortfolioStrategyService,
     classify_quant_rating,
+    compute_market_regime,
     compute_stock_technicals,
+    evaluate_pass1_quality,
+    evaluate_pass2_technicals,
 )
 from quant_ratings_service import QUANT_RATING_MAX_AGE_DAYS, QuantRatingsService
 from ui_components import (
@@ -77,6 +87,36 @@ def _fmt_qty(value: Optional[float]) -> str:
     if num.is_integer():
         return f"{int(num):,}"
     return f"{num:,.4f}".rstrip("0").rstrip(".")
+
+
+def _get_cached_market_regime(
+    market_service: MarketDataService,
+    force_refresh: bool,
+) -> MarketRegimeSnapshot:
+    """Reuse daily SPY/IWM/^VIX Market Regime snapshot shared with Portfolio."""
+    today_et = datetime.now(timezone.utc).astimezone(EASTERN_TZ).strftime("%Y-%m-%d")
+    cache_key = "market_regime_cache_v1"
+    cached = st.session_state.get(cache_key)
+    if cached is not None and not force_refresh and cached.get("date") == today_et:
+        return cached["regime"]
+
+    batch_res = market_service.get_historical_data_batch(
+        ["SPY", "IWM", "^VIX"],
+        period="2y",
+        interval="1d",
+        broker_name=None,
+    )
+    spy_res = batch_res.get("SPY")
+    iwm_res = batch_res.get("IWM")
+    vix_res = batch_res.get("^VIX")
+    regime = compute_market_regime(
+        spy_df=spy_res.data if (spy_res and spy_res.is_available) else None,
+        iwm_df=iwm_res.data if (iwm_res and iwm_res.is_available) else None,
+        vix_df=vix_res.data if (vix_res and vix_res.is_available) else None,
+        fetched_at=spy_res.fetched_at if spy_res else None,
+    )
+    st.session_state[cache_key] = {"date": today_et, "regime": regime}
+    return regime
 
 
 def _build_stock_price_ma_chart(
@@ -310,6 +350,24 @@ try:
 
     user_categories = strategy_service.get_user_categories(current_user_id)
     current_bucket = user_categories.get(symbol, BUCKET_UNASSIGNED)
+    user_conviction = strategy_service.get_user_conviction(current_user_id, symbol)
+    market_regime = _get_cached_market_regime(market_service, force_refresh=force_refresh)
+
+    eval_bucket = BUCKET_MOMENTUM if current_bucket == BUCKET_MOMENTUM else BUCKET_CORE
+    pass1 = evaluate_pass1_quality(
+        symbol=symbol,
+        live_price=live_price,
+        technicals=tech,
+        quant_rating_result=quant_res,
+        market_regime=market_regime,
+        conviction=user_conviction,
+    )
+    pass2 = evaluate_pass2_technicals(
+        symbol=symbol,
+        live_price=live_price,
+        technicals=tech,
+        bucket=eval_bucket,
+    )
 
     # ==========================================================
     # Section 1: Live Quote, Bucket Selector & Seeking Alpha Ratings
@@ -346,6 +404,85 @@ try:
             unsafe_allow_html=True,
         )
         render_quant_rating_breakdown(quant_res)
+
+    # ==========================================================
+    # Section 1B: 3-Pass Assessment (Pass 1 Quality & RS + Pass 2 Zones)
+    # ==========================================================
+    st.markdown("---")
+    st.subheader("🧭 Pass 1 (Quality & Relative Strength) & Pass 2 (Technical Posture & Zones)")
+    st.caption(
+        "Cost-basis-free evaluation — identical across all accounts and works on unowned watchlist stocks."
+    )
+
+    if pass1.divergence_warning:
+        st.markdown(
+            f'<div class="divergence-banner">{html.escape(pass1.divergence_warning)}</div>',
+            unsafe_allow_html=True,
+        )
+        st.write("")
+
+    p1_col, p2_col = st.columns(2)
+    with p1_col:
+        with st.container(border=True):
+            q_mod = (
+                "pass-strong"
+                if pass1.quality_grade == QUALITY_STRONG
+                else ("pass-weak" if pass1.quality_grade == QUALITY_WEAK else "pass-neutral")
+            )
+            rs_mod = (
+                "rs-out"
+                if pass1.rs_label == "Outperforming"
+                else ("rs-lag" if pass1.rs_label == "Lagging" else "rs-in")
+            )
+            st.markdown(
+                "".join(
+                    [
+                        '<h4>Pass 1 · Company Quality &amp; RS &nbsp;',
+                        f'<span class="action-badge {q_mod}">{html.escape(pass1.quality_badge)}</span> ',
+                        f'<span class="action-badge {rs_mod}">RS: {html.escape(pass1.rs_label)}</span></h4>',
+                    ]
+                ),
+                unsafe_allow_html=True,
+            )
+            rs20_txt = f"{pass1.rs_20d_pct:+.2f}%" if pass1.rs_20d_pct is not None else "—"
+            rs60_txt = f"{pass1.rs_60d_pct:+.2f}%" if pass1.rs_60d_pct is not None else "—"
+            st.write(f"**Relative Strength vs. SPY (20d / 60d):** `{rs20_txt}` / `{rs60_txt}`")
+            st.write(f"**My Conviction ({CONVICTION_MAX_AGE_DAYS}d expiry):** {pass1.conviction.label}")
+            if pass1.reasons:
+                st.write(f"**Key Signals:** {'; '.join(pass1.reasons)}")
+            else:
+                st.write("**Key Signals:** Neutral / Developing")
+
+    with p2_col:
+        with st.container(border=True):
+            st.markdown(
+                "".join(
+                    [
+                        '<h4>Pass 2 · Technical Posture &amp; Zones &nbsp;',
+                        f'<span class="action-badge posture">{html.escape(pass2.posture_badge)}</span></h4>',
+                    ]
+                ),
+                unsafe_allow_html=True,
+            )
+            buy_z_txt = (
+                f"${pass2.buy_zone_low:,.2f} – ${pass2.buy_zone_high:,.2f} ({pass2.buy_zone_label})"
+                if pass2.buy_zone_low is not None and pass2.buy_zone_high is not None
+                else "Unavailable"
+            )
+            bounce_txt = (
+                f"${pass2.bounce_target_price:,.2f} ({pass2.bounce_target_label})"
+                if pass2.bounce_target_price is not None
+                else "Unavailable"
+            )
+            floor_txt = (
+                f"${pass2.structural_floor:,.2f} ({pass2.structural_floor_label})"
+                if pass2.structural_floor is not None
+                else "Unavailable"
+            )
+            st.write(f"**Pullback Buy Zone:** {buy_z_txt}")
+            st.write(f"**Bounce / Trim Target:** {bounce_txt}")
+            st.write(f"**Structural Floor ({eval_bucket}):** {floor_txt}")
+            st.caption(f"🔭 {pass2.forward_add_note}")
 
     # ==========================================================
     # Section 2: Your Position Summary (Per-Account Breakdown if Owned)
@@ -503,7 +640,70 @@ try:
         st.info(f"Calculated technical indicators unavailable: {tech.error or 'Insufficient history'}")
 
     # ==========================================================
-    # Section 5: Personal Notes (Per-User, Persisted in Cloud SQL)
+    # Section 5: Expiring Personal Conviction (1–5, 30-day TTL)
+    # ==========================================================
+    st.markdown("---")
+    st.subheader(f"🎯 My Conviction for {symbol}")
+    st.caption(
+        f"Optional personal conviction (1–5) automatically expires after **{CONVICTION_MAX_AGE_DAYS} days** (fail-closed) "
+        "so stale views never linger. High conviction never hides objective warnings — it triggers a Divergence alert instead."
+    )
+
+    conv_left, conv_right = st.columns([2.5, 1.5])
+    with conv_left:
+        if user_conviction.is_available and user_conviction.expires_at is not None:
+            st.info(
+                f"Active Conviction: **{user_conviction.label}** · "
+                f"Updated {format_et_timestamp(user_conviction.updated_at)} · "
+                f"Expires **{format_et_timestamp(user_conviction.expires_at)}**"
+            )
+        elif user_conviction.is_expired:
+            st.warning(
+                f"⏰ Previous Conviction (**{user_conviction.raw_score}/5**) expired on "
+                f"**{format_et_timestamp(user_conviction.expires_at)}** — currently ignored until you reconfirm."
+            )
+        else:
+            st.caption("No personal conviction recorded for this symbol yet.")
+
+        default_slider = (
+            user_conviction.score
+            if user_conviction.is_available and user_conviction.score in CONVICTION_LABELS
+            else (user_conviction.raw_score if user_conviction.raw_score in CONVICTION_LABELS else 3)
+        )
+        picked_score = st.select_slider(
+            f"Select Conviction Level for {symbol}",
+            options=[1, 2, 3, 4, 5],
+            value=default_slider,
+            format_func=lambda s: CONVICTION_LABELS[s],
+            key=f"detail_conviction_slider_{symbol}",
+        )
+    with conv_right:
+        st.write("")
+        st.write("")
+        if st.button(
+            "💾 Save Conviction (30d)",
+            type="primary",
+            use_container_width=True,
+            key=f"detail_save_conviction_{symbol}",
+        ):
+            strategy_service.set_user_conviction(current_user_id, symbol, int(picked_score))
+            st.session_state["stock_detail_flash"] = (
+                f"✅ Saved conviction **{CONVICTION_LABELS[int(picked_score)]}** for **{symbol}** "
+                f"(valid for {CONVICTION_MAX_AGE_DAYS} days)."
+            )
+            st.rerun()
+        if user_conviction.is_available or user_conviction.is_expired:
+            if st.button(
+                "🗑️ Clear Conviction",
+                use_container_width=True,
+                key=f"detail_clear_conviction_{symbol}",
+            ):
+                strategy_service.set_user_conviction(current_user_id, symbol, None)
+                st.session_state["stock_detail_flash"] = f"Cleared personal conviction for **{symbol}**."
+                st.rerun()
+
+    # ==========================================================
+    # Section 6: Personal Notes (Per-User, Persisted in Cloud SQL)
     # ==========================================================
     st.markdown("---")
     st.subheader(f"📝 Personal Notes for {symbol}")

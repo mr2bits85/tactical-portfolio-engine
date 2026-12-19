@@ -11,6 +11,7 @@ import pandas as pd
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from data_processor import TAX_DEFERRED, TAX_ROTH, TAX_TAXABLE, infer_tax_treatment
 from models import Base
 from portfolio_strategy_service import (
     ACK_ACTIVE,
@@ -19,16 +20,26 @@ from portfolio_strategy_service import (
     BUCKET_CORE,
     BUCKET_MOMENTUM,
     BUCKET_UNASSIGNED,
+    POSTURE_WEAK,
     PRIORITY_ON_TRACK,
     PRIORITY_OPPORTUNITY,
     PRIORITY_URGENT,
+    QUALITY_STRONG,
+    QUALITY_WEAK,
+    AccountPositionInput,
     PortfolioStrategyService,
     StockTechnicals,
+    build_user_conviction,
     classify_quant_rating,
+    compute_bounce_target,
+    compute_market_regime,
     compute_stock_technicals,
     evaluate_acknowledgement_state,
     evaluate_core_position,
     evaluate_momentum_position,
+    evaluate_pass1_quality,
+    evaluate_pass2_technicals,
+    evaluate_pass3_account_execution,
 )
 from quant_ratings_service import QuantRatingResult
 
@@ -339,6 +350,199 @@ class TestSegmentationAndAckPersistence(unittest.TestCase):
         # Clearing notes while unassigned cleans up the row cleanly
         self.svc.set_user_ticker_notes(1, "MU", "   ")
         self.assertEqual(self.svc.get_user_ticker_notes(1, "MU"), "")
+
+    def test_conviction_persistence_expiry_and_per_account_acknowledgements(self):
+        t0 = datetime(2026, 12, 1, 15, 0, 0, tzinfo=timezone.utc)
+        self.svc.set_user_conviction(1, "nvda", 5, now_utc=t0)
+
+        # Fresh within 30 days
+        conv_fresh = self.svc.get_user_conviction(1, "NVDA", as_of_utc=t0 + timedelta(days=15))
+        self.assertTrue(conv_fresh.is_available)
+        self.assertFalse(conv_fresh.is_expired)
+        self.assertEqual(conv_fresh.score, 5)
+
+        # Fail-closed after 30 days
+        conv_exp = self.svc.get_user_conviction(1, "NVDA", as_of_utc=t0 + timedelta(days=31))
+        self.assertFalse(conv_exp.is_available)
+        self.assertTrue(conv_exp.is_expired)
+        self.assertIsNone(conv_exp.score)
+        self.assertEqual(conv_exp.raw_score, 5)
+
+        # Unassigning bucket preserves conviction score
+        self.svc.set_user_category(1, "NVDA", BUCKET_CORE)
+        self.svc.set_user_category(1, "NVDA", BUCKET_UNASSIGNED)
+        conv_still = self.svc.get_user_conviction(1, "NVDA", as_of_utc=t0 + timedelta(days=1))
+        self.assertTrue(conv_still.is_available)
+        self.assertEqual(conv_still.score, 5)
+
+        # Independent per-account order acknowledgements for NVDA in Account 101 vs Account 102
+        self.svc.mark_action_acknowledged(
+            user_id=1,
+            symbol="NVDA",
+            bucket=BUCKET_MOMENTUM,
+            action_type="ORDER_PLACED",
+            rule_name="MOMENTUM_STRONG_RUNNER",
+            recommended_price=128.80,
+            snooze_days=7,
+            now_utc=t0,
+            account_id=101,
+        )
+        self.svc.mark_action_acknowledged(
+            user_id=1,
+            symbol="NVDA",
+            bucket=BUCKET_MOMENTUM,
+            action_type="ORDER_PLACED",
+            rule_name="MOMENTUM_DOWNSIDE_PLAN",
+            recommended_price=131.00,
+            snooze_days=7,
+            now_utc=t0,
+            account_id=102,
+        )
+        acct_acks = self.svc.get_active_account_acknowledgements(1, BUCKET_MOMENTUM)
+        self.assertIn(("NVDA", 101), acct_acks)
+        self.assertIn(("NVDA", 102), acct_acks)
+        self.assertEqual(acct_acks[("NVDA", 101)].rule_name, "MOMENTUM_STRONG_RUNNER")
+        self.assertEqual(acct_acks[("NVDA", 102)].rule_name, "MOMENTUM_DOWNSIDE_PLAN")
+
+        # Clearing account 101 leaves account 102 intact!
+        self.svc.clear_acknowledged_action(1, "NVDA", BUCKET_MOMENTUM, account_id=101)
+        acct_acks_after = self.svc.get_active_account_acknowledgements(1, BUCKET_MOMENTUM)
+        self.assertNotIn(("NVDA", 101), acct_acks_after)
+        self.assertIn(("NVDA", 102), acct_acks_after)
+
+
+class TestPart2ThreePassAndMultiAccount(unittest.TestCase):
+    def test_market_regime_and_rs_vs_spy_outperformer_in_correction(self):
+        # Empty SPY df fails closed
+        empty_regime = compute_market_regime(None)
+        self.assertFalse(empty_regime.is_available)
+
+        # Construct SPY down -10% over last 20 bars, IWM down -13%, VIX at 28
+        spy_closes = np.concatenate([np.linspace(500.0, 550.0, 230), np.linspace(550.0, 495.0, 21)])
+        iwm_closes = np.concatenate([np.linspace(200.0, 220.0, 230), np.linspace(220.0, 191.4, 21)])
+        vix_closes = np.concatenate([np.full(245, 16.0), np.linspace(18.0, 28.0, 6)])
+
+        regime = compute_market_regime(
+            _make_ohlc(spy_closes),
+            _make_ohlc(iwm_closes),
+            _make_ohlc(vix_closes),
+        )
+        self.assertTrue(regime.is_available)
+        self.assertAlmostEqual(regime.spy_ret_20d_pct, -10.0, delta=0.5)
+        self.assertAlmostEqual(regime.vix_level, 28.0, places=1)
+        self.assertLess(regime.iwm_vs_spy_20d_pct, -2.0)
+
+        # Stock down only -5% while SPY is down -10% -> +5% RS Outperforming!
+        tech = _make_tech(ret_20d_pct=-5.0, ret_60d_pct=4.0, sma_200=250.0, high_52=330.0)
+        p1 = evaluate_pass1_quality(
+            symbol="AVGO",
+            live_price=300.0,
+            technicals=tech,
+            market_regime=regime,
+        )
+        self.assertEqual(p1.rs_label, "Outperforming")
+        self.assertGreater(p1.rs_20d_pct, 4.0)
+        self.assertEqual(p1.quality_grade, QUALITY_STRONG)
+
+    def test_pass1_conviction_divergence_never_suppresses_weak_quality(self):
+        t0 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+        high_conv = build_user_conviction(5, updated_at=t0, as_of_utc=t0 + timedelta(days=5))
+        low_quant = QuantRatingResult(
+            raw_symbol="MU", matched_symbol="MU", asset_class="STOCK", name="Micron",
+            quant_rating=1.8, sa_analyst_rating=2.5, wall_street_rating=3.0, quant_ranking=4000,
+            uploaded_at=t0, is_stale=False, is_available=True,
+        )
+        weak_tech = _make_tech(symbol="MU", sma_200=120.0, high_52=150.0, ret_20d_pct=-14.0)
+        p1 = evaluate_pass1_quality(
+            symbol="MU",
+            live_price=95.0,
+            technicals=weak_tech,
+            quant_rating_result=low_quant,
+            conviction=high_conv,
+        )
+        self.assertEqual(p1.quality_grade, QUALITY_WEAK)
+        self.assertIsNotNone(p1.divergence_warning)
+        self.assertIn("Conviction vs. Market Divergence", p1.divergence_warning)
+
+        # Expired conviction produces no divergence warning (fail-closed)
+        expired_conv = build_user_conviction(5, updated_at=t0, as_of_utc=t0 + timedelta(days=35))
+        self.assertTrue(expired_conv.is_expired)
+        p1_exp = evaluate_pass1_quality(
+            symbol="MU",
+            live_price=95.0,
+            technicals=weak_tech,
+            quant_rating_result=low_quant,
+            conviction=expired_conv,
+        )
+        self.assertIsNone(p1_exp.divergence_warning)
+
+    def test_pass2_explicit_bounce_target_and_downside_wording(self):
+        tech = _make_tech(
+            symbol="AMD", ema_20=92.50, sma_50=98.00, sma_50_slope_pct=-3.5, low_10=82.0, atr_14=2.5
+        )
+        b_price, b_label = compute_bounce_target(85.0, tech)
+        self.assertAlmostEqual(b_price, 92.50, places=2)
+        self.assertEqual(b_label, "20-Day EMA")
+        self.assertGreater(b_price, 85.0)
+
+        p2 = evaluate_pass2_technicals("AMD", 85.0, tech, bucket=BUCKET_MOMENTUM)
+        self.assertEqual(p2.posture, POSTURE_WEAK)
+        self.assertAlmostEqual(p2.bounce_target_price, 92.50, places=2)
+        self.assertLess(p2.structural_floor, 85.0)
+
+        # Momentum downside wording must include the explicit dollar bounce price
+        mom = evaluate_momentum_position("AMD", live_price=85.0, avg_cost=100.0, technicals=tech)
+        self.assertIn("$92.50", mom.recommended_order_summary)
+        self.assertIn("20-Day EMA", mom.recommended_order_summary)
+
+    def test_pass3_multi_account_execution_tailored_per_account(self):
+        # Same healthy uptrending stock NVDA at $140 held in two accounts with different cost bases
+        tech = _make_tech(
+            symbol="NVDA", ema_20=138.0, sma_50=130.0, sma_50_slope_pct=3.0,
+            sma_100=120.0, sma_200=110.0, high_52=145.0, low_10=133.0, atr_14=3.0,
+            macd_line=2.0, macd_signal=1.0, ret_20d_pct=8.0,
+        )
+        p1 = evaluate_pass1_quality("NVDA", 140.0, tech)
+        p2 = evaluate_pass2_technicals("NVDA", 140.0, tech, bucket=BUCKET_MOMENTUM)
+
+        # Account 1: Rollover IRA bought early at $100 (+40% gain -> Strong Runner Trailing Stop)
+        acct_ira = AccountPositionInput(
+            account_id=101,
+            account_number="Rollover IRA *2222",
+            tax_treatment=TAX_DEFERRED,
+            quantity=10.0,
+            avg_cost=100.0,
+            basis=1000.0,
+        )
+        # Account 2: ROTH IRA bought high at $165 (-15.2% loss -> Downside Action Plan w/ explicit bounce price)
+        acct_roth = AccountPositionInput(
+            account_id=102,
+            account_number="ROTH IRA *3333",
+            tax_treatment=TAX_ROTH,
+            quantity=5.0,
+            avg_cost=165.0,
+            basis=825.0,
+        )
+
+        plan_ira = evaluate_pass3_account_execution(
+            "NVDA", BUCKET_MOMENTUM, 140.0, acct_ira, tech, p1, p2
+        )
+        plan_roth = evaluate_pass3_account_execution(
+            "NVDA", BUCKET_MOMENTUM, 140.0, acct_roth, tech, p1, p2
+        )
+        self.assertEqual(plan_ira.rule_name, "MOMENTUM_STRONG_RUNNER")
+        self.assertEqual(plan_ira.order_type, "TRAILING STOP %")
+        self.assertEqual(plan_roth.rule_name, "MOMENTUM_DOWNSIDE_PLAN")
+        self.assertEqual(plan_roth.order_type, "DOWNSIDE PLAN")
+        self.assertIn("$", plan_roth.recommended_order_summary)
+        self.assertLess(plan_roth.trigger_price, 140.0)
+
+    def test_infer_tax_treatment(self):
+        self.assertEqual(infer_tax_treatment("ROTH IRA *3333"), TAX_ROTH)
+        self.assertEqual(infer_tax_treatment("Rollover IRA *2222"), TAX_DEFERRED)
+        self.assertEqual(infer_tax_treatment("401(k) Plan *9999"), TAX_DEFERRED)
+        self.assertEqual(infer_tax_treatment("Individual - TOD *1111"), TAX_TAXABLE)
+        self.assertEqual(infer_tax_treatment("Joint Brokerage"), TAX_TAXABLE)
 
 
 if __name__ == "__main__":

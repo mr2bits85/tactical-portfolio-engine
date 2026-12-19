@@ -29,6 +29,8 @@ class UserTickerSettings(Base):
     symbol: Mapped[str] = mapped_column(String(20), nullable=False)
     category: Mapped[str] = mapped_column(String(50), nullable=False)  # Core, Momentum, etc.
     custom_stop_loss: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    conviction_score: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # 1-5 user conviction
+    conviction_updated_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
 class BrokerageAccounts(Base):
@@ -46,6 +48,7 @@ class BrokerageAccounts(Base):
     user_id: Mapped[int] = mapped_column(Integer, nullable=False)  # Foreign key to users.id
     broker_name: Mapped[str] = mapped_column(String(50), nullable=False)  # e.g., Fidelity, E-Trade
     account_number: Mapped[str] = mapped_column(String(255), nullable=False)  # Matches Fidelity's string identifier
+    tax_treatment: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)  # ROTH, TAX_DEFERRED, TAXABLE
 
 class PortfolioSnapshots(Base):
     __tablename__ = 'portfolio_snapshots'
@@ -81,6 +84,7 @@ class RecommendationActions(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(Integer, nullable=False)  # Foreign key to users.id
+    account_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # Optional FK to brokerage_accounts.id
     symbol: Mapped[str] = mapped_column(String(20), nullable=False)
     bucket: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)  # Core, Momentum
     action_type: Mapped[str] = mapped_column(String(50), nullable=False)  # REVIEWED, ORDER_PLACED, etc.

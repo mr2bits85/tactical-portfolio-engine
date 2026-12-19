@@ -45,16 +45,28 @@ from portfolio_strategy_service import (
     PRIORITY_OPPORTUNITY,
     PRIORITY_SORT_ORDER,
     PRIORITY_URGENT,
+    QUALITY_STRONG,
+    QUALITY_WEAK,
+    AccountExecutionPlan,
+    AccountPositionInput,
     AckEvaluation,
     CoreEvaluation,
+    MarketRegimeSnapshot,
     MomentumEvaluation,
+    Pass1QualityResult,
+    Pass2TechnicalResult,
     PortfolioStrategyService,
     StockTechnicals,
+    UserConvictionResult,
     classify_quant_rating,
+    compute_market_regime,
     compute_stock_technicals,
     evaluate_acknowledgement_state,
     evaluate_core_position,
     evaluate_momentum_position,
+    evaluate_pass1_quality,
+    evaluate_pass2_technicals,
+    evaluate_pass3_account_execution,
 )
 from quant_ratings_service import (
     QUANT_RATING_MAX_AGE_DAYS,
@@ -100,7 +112,10 @@ def _fmt_qty(value: Optional[float]) -> str:
 
 
 def _aggregate_equity_positions(equity_rows: List[Any]) -> Dict[str, Dict[str, Any]]:
-    """Aggregate multi-account equity holdings per symbol for clean per-symbol Action Cards."""
+    """
+    Aggregate multi-account equity holdings per symbol while preserving individual
+    account slices (`AccountPositionInput`) for Pass 3 per-account execution.
+    """
     agg: Dict[str, Dict[str, Any]] = {}
     for r in equity_rows:
         sym = (r.symbol or "").strip().upper()
@@ -115,16 +130,18 @@ def _aggregate_equity_positions(equity_rows: List[Any]) -> Dict[str, Dict[str, A
                 "total_basis": 0.0,
                 "has_basis": False,
                 "accounts": [],
+                "account_map": {},
                 "earnings_date": None,
                 "div_ex_date": None,
             },
         )
         if not entry["description"] and r.description:
             entry["description"] = r.description
-        if r.total_quantity is not None:
-            entry["total_quantity"] += float(r.total_quantity)
-        if r.basis is not None:
-            entry["total_basis"] += float(r.basis)
+        qty_val = float(r.total_quantity) if r.total_quantity is not None else 0.0
+        basis_val = float(r.basis) if r.basis is not None else None
+        entry["total_quantity"] += qty_val
+        if basis_val is not None:
+            entry["total_basis"] += basis_val
             entry["has_basis"] = True
         if r.account_number and r.account_number not in entry["accounts"]:
             entry["accounts"].append(r.account_number)
@@ -133,10 +150,181 @@ def _aggregate_equity_positions(equity_rows: List[Any]) -> Dict[str, Dict[str, A
         if not entry["div_ex_date"] and getattr(r, "div_ex_date", None):
             entry["div_ex_date"] = r.div_ex_date
 
+        acct_id = int(getattr(r, "account_id", 0) or 0)
+        acct_entry = entry["account_map"].setdefault(
+            acct_id,
+            {
+                "account_id": acct_id,
+                "account_number": r.account_number or "Account",
+                "tax_treatment": getattr(r, "tax_treatment", None),
+                "quantity": 0.0,
+                "basis": 0.0,
+                "has_basis": False,
+                "avg_cost_fallback": float(r.avg_cost) if r.avg_cost is not None else None,
+            },
+        )
+        acct_entry["quantity"] += qty_val
+        if basis_val is not None:
+            acct_entry["basis"] += basis_val
+            acct_entry["has_basis"] = True
+
     for entry in agg.values():
         qty = entry["total_quantity"]
         entry["avg_cost"] = (entry["total_basis"] / qty) if (entry["has_basis"] and qty > 0) else None
+        acct_positions: List[AccountPositionInput] = []
+        for ae in entry["account_map"].values():
+            aq = ae["quantity"]
+            ab = ae["basis"] if ae["has_basis"] else None
+            a_avg = (ab / aq) if (ab is not None and aq > 0) else ae["avg_cost_fallback"]
+            acct_positions.append(
+                AccountPositionInput(
+                    account_id=ae["account_id"],
+                    account_number=ae["account_number"],
+                    tax_treatment=ae["tax_treatment"],
+                    quantity=aq,
+                    avg_cost=a_avg,
+                    basis=ab,
+                )
+            )
+        acct_positions.sort(key=lambda x: x.account_number)
+        entry["account_positions"] = acct_positions
     return agg
+
+
+def _get_cached_market_regime(
+    market_service: MarketDataService,
+    force_refresh: bool,
+) -> MarketRegimeSnapshot:
+    """
+    Fetch lightweight macro benchmarks (SPY, IWM, ^VIX) once per Eastern day in
+    session state for the Market Regime strip and Relative Strength vs. SPY.
+    """
+    today_et = datetime.now(timezone.utc).astimezone(EASTERN_TZ).strftime("%Y-%m-%d")
+    cache_key = "market_regime_cache_v1"
+    cached = st.session_state.get(cache_key)
+    if cached is not None and not force_refresh and cached.get("date") == today_et:
+        return cached["regime"]
+
+    benchmarks = ["SPY", "IWM", "^VIX"]
+    batch_res = market_service.get_historical_data_batch(
+        benchmarks,
+        period="2y",
+        interval="1d",
+        broker_name=None,
+    )
+    spy_res = batch_res.get("SPY")
+    iwm_res = batch_res.get("IWM")
+    vix_res = batch_res.get("^VIX")
+
+    regime = compute_market_regime(
+        spy_df=spy_res.data if (spy_res and spy_res.is_available) else None,
+        iwm_df=iwm_res.data if (iwm_res and iwm_res.is_available) else None,
+        vix_df=vix_res.data if (vix_res and vix_res.is_available) else None,
+        fetched_at=spy_res.fetched_at if spy_res else None,
+    )
+    st.session_state[cache_key] = {"date": today_et, "regime": regime}
+    return regime
+
+
+def _render_market_regime_strip(regime: MarketRegimeSnapshot) -> None:
+    """Render the compact Market Regime Context Strip (SPY, ^VIX, IWM vs. SPY)."""
+    if not regime.is_available:
+        st.caption("ℹ️ Market Regime Context (`SPY`, `IWM`, `^VIX`) temporarily unavailable.")
+        return
+
+    spy_val = _fmt_currency(regime.spy_price)
+    spy_1d = f"{regime.spy_ret_1d_pct:+.2f}% 1d" if regime.spy_ret_1d_pct is not None else "—"
+    spy_20d = f"{regime.spy_ret_20d_pct:+.1f}% 20d" if regime.spy_ret_20d_pct is not None else "—"
+
+    vix_val = f"{regime.vix_level:.2f}" if regime.vix_level is not None else "—"
+    vix_5d = (
+        f"5d change: {regime.vix_5d_change_pct:+.1f}%"
+        if regime.vix_5d_change_pct is not None
+        else "5d change: —"
+    )
+    vix_tag = ""
+    if regime.vix_level is not None:
+        if regime.vix_level >= 25.0:
+            vix_tag = " · 🔴 Elevated"
+        elif regime.vix_level >= 18.0:
+            vix_tag = " · 🟡 Watchful"
+        else:
+            vix_tag = " · 🟢 Calm"
+
+    iwm_20d = (
+        f"IWM vs SPY 20d: {regime.iwm_vs_spy_20d_pct:+.1f}%"
+        if regime.iwm_vs_spy_20d_pct is not None
+        else "IWM vs SPY: —"
+    )
+    ts_txt = format_et_timestamp(regime.fetched_at) if regime.fetched_at else "—"
+
+    strip_html = "".join(
+        [
+            '<div class="regime-strip">',
+            '<div class="regime-item">',
+            '<span class="regime-label">Market Regime · SPY</span>',
+            f'<span class="regime-value">{html.escape(regime.spy_trend_label)}</span>',
+            f'<span class="regime-sub">SPY {html.escape(spy_val)} ({html.escape(spy_1d)} · {html.escape(spy_20d)})</span>',
+            "</div>",
+            '<div class="regime-item">',
+            '<span class="regime-label">Volatility · ^VIX</span>',
+            f'<span class="regime-value">{html.escape(vix_val)}{html.escape(vix_tag)}</span>',
+            f'<span class="regime-sub">{html.escape(vix_5d)}</span>',
+            "</div>",
+            '<div class="regime-item">',
+            '<span class="regime-label">Breadth · IWM vs. SPY</span>',
+            f'<span class="regime-value">{html.escape(regime.breadth_label)}</span>',
+            f'<span class="regime-sub">{html.escape(iwm_20d)} · Updated {html.escape(ts_txt)}</span>',
+            "</div>",
+            "</div>",
+        ]
+    )
+    st.markdown(strip_html, unsafe_allow_html=True)
+
+
+def _format_tax_label(tax_treatment: Optional[str]) -> str:
+    mapping = {
+        "ROTH": "Roth",
+        "TAX_DEFERRED": "Tax-Deferred",
+        "TAXABLE": "Taxable",
+    }
+    return mapping.get((tax_treatment or "").upper(), "Account")
+
+
+def _build_pass_badges_html(pass1: Pass1QualityResult, pass2: Pass2TechnicalResult) -> str:
+    """Build flat HTML badges for Pass 1 Quality, Relative Strength vs. SPY, Pass 2 Posture, and Conviction."""
+    if pass1.quality_grade == QUALITY_STRONG:
+        q_cls = "pass-strong"
+    elif pass1.quality_grade == QUALITY_WEAK:
+        q_cls = "pass-weak"
+    else:
+        q_cls = "pass-neutral"
+
+    badges: List[str] = [
+        f'<span class="action-badge {q_cls}">P1: {html.escape(pass1.quality_badge)}</span>'
+    ]
+
+    if pass1.rs_label == "Outperforming":
+        rs_cls = "rs-out"
+    elif pass1.rs_label == "Lagging":
+        rs_cls = "rs-lag"
+    else:
+        rs_cls = "rs-in"
+
+    if pass1.rs_20d_pct is not None:
+        rs_txt = f"RS vs SPY: {pass1.rs_20d_pct:+.1f}% ({pass1.rs_label})"
+        badges.append(f'<span class="action-badge {rs_cls}">{html.escape(rs_txt)}</span>')
+
+    badges.append(f'<span class="action-badge posture">P2: {html.escape(pass2.posture_badge)}</span>')
+
+    if pass1.conviction.is_available and pass1.conviction.score is not None:
+        badges.append(
+            f'<span class="action-badge quant">Conviction: {pass1.conviction.score}/5</span>'
+        )
+    elif pass1.conviction.is_expired:
+        badges.append('<span class="action-badge changed">Conviction Expired</span>')
+
+    return "".join(badges)
 
 
 def _get_cached_technicals(
@@ -211,19 +399,32 @@ def _render_core_action_card(
     tech: Optional[StockTechnicals],
     evaluation: CoreEvaluation,
     ack_eval: AckEvaluation,
+    pass1: Pass1QualityResult,
+    pass2: Pass2TechnicalResult,
+    acct_plans: List[AccountExecutionPlan],
 ) -> None:
-    """Render a flat-HTML, non-truncating Core Stock Action Card styled via assets/style.css."""
+    """Render a flat-HTML, non-truncating 3-Pass Core Stock Action Card styled via assets/style.css."""
     sym = pos["symbol"]
     desc = pos.get("description") or ""
     qty = pos["total_quantity"]
     avg_cost = pos.get("avg_cost")
     total_basis = pos["total_basis"] if pos.get("has_basis") else None
-    accounts_str = ", ".join(pos.get("accounts") or [])
-    earnings_str = pos.get("earnings_date") or "Placeholder (CSV/API)"
+    accounts_list = pos.get("accounts") or []
+    accounts_str = (
+        f"Account: {accounts_list[0]}"
+        if len(accounts_list) == 1
+        else f"Accounts ({len(accounts_list)}): {', '.join(accounts_list)}"
+    )
+    earnings_str = pos.get("earnings_date") or "—"
 
-    if evaluation.priority == PRIORITY_URGENT:
+    top_plan = acct_plans[0] if acct_plans else None
+    eff_priority = top_plan.priority if top_plan else evaluation.priority
+    eff_badge = top_plan.status_badge if top_plan else evaluation.status_badge
+    eff_plan_text = top_plan.position_plan if top_plan else evaluation.position_plan
+
+    if eff_priority == PRIORITY_URGENT:
         card_cls, badge_cls = "priority-urgent", "urgent"
-    elif evaluation.priority == PRIORITY_OPPORTUNITY:
+    elif eff_priority == PRIORITY_OPPORTUNITY:
         card_cls, badge_cls = "priority-opportunity", "opportunity"
     else:
         card_cls, badge_cls = "priority-on-track", "on-track"
@@ -239,6 +440,7 @@ def _render_core_action_card(
     pl_str = _compute_pl_display(qty, total_basis, quote)
 
     quant_cls, quant_badge_text = classify_quant_rating(quant_res)
+    pass_badges_html = _build_pass_badges_html(pass1, pass2)
 
     changed_badge_html = ""
     change_banner_html = ""
@@ -249,6 +451,10 @@ def _render_core_action_card(
                 f'<div class="action-change-banner">🔔 <strong>Resurfaced:</strong> '
                 f'{html.escape(ack_eval.reason)}</div>'
             )
+
+    divergence_html = ""
+    if pass1.divergence_warning:
+        divergence_html = f'<div class="divergence-banner">{html.escape(pass1.divergence_warning)}</div>'
 
     trend_str = tech.trend_label if (tech and tech.is_available) else "Indicators Unavailable"
     sma50_str = _fmt_currency(tech.sma_50) if (tech and tech.is_available) else "—"
@@ -262,7 +468,39 @@ def _render_core_action_card(
         buy_val = f"${zones.buy_zone_low:,.2f} – ${zones.buy_zone_high:,.2f}"
     else:
         buy_val = "—"
-    trim_val = _fmt_currency(zones.trim_zone_start) if zones.trim_zone_start is not None else "—"
+
+    if eff_priority == PRIORITY_URGENT and pass2.bounce_target_price is not None:
+        fourth_label = "Bounce Trim Target"
+        fourth_val = _fmt_currency(pass2.bounce_target_price)
+        fourth_sub = pass2.bounce_target_label
+    else:
+        fourth_label = "Optional Trim Zone"
+        fourth_val = _fmt_currency(zones.trim_zone_start) if zones.trim_zone_start is not None else "—"
+        fourth_sub = zones.trim_zone_label
+
+    # Multi-account summary strip inside Core card when held in 2+ accounts
+    multi_acct_html = ""
+    if len(acct_plans) > 1:
+        acct_rows_html: List[str] = []
+        for ap in acct_plans:
+            ap_gain = f"{ap.gain_pct:+.1f}%" if ap.gain_pct is not None else "—"
+            tax_lbl = _format_tax_label(ap.tax_treatment)
+            acct_rows_html.append(
+                "".join(
+                    [
+                        '<div class="acct-exec-row">',
+                        '<div class="acct-exec-top">',
+                        f'<strong>{html.escape(ap.account_number)}</strong>',
+                        f'<span class="acct-tax-pill">{html.escape(tax_lbl)}</span>',
+                        f'<span>Shares: <strong>{html.escape(_fmt_qty(ap.quantity))}</strong></span>',
+                        f'<span>Avg Cost: <strong>{html.escape(_fmt_currency(ap.avg_cost))}</strong></span>',
+                        f'<span>P/L: <strong>{html.escape(ap_gain)}</strong></span>',
+                        "</div>",
+                        "</div>",
+                    ]
+                )
+            )
+        multi_acct_html = "".join(acct_rows_html)
 
     card_html = "".join(
         [
@@ -271,8 +509,9 @@ def _render_core_action_card(
             '<div class="action-card-ident">',
             '<div class="action-card-title-row">',
             f'<span class="action-card-symbol">{html.escape(sym)}</span>',
-            f'<span class="action-badge {badge_cls}">{html.escape(evaluation.status_badge)}</span>',
+            f'<span class="action-badge {badge_cls}">{html.escape(eff_badge)}</span>',
             f'<span class="action-badge {quant_cls}">{html.escape(quant_badge_text)}</span>',
+            pass_badges_html,
             changed_badge_html,
             "</div>",
             f'<div class="action-card-desc">{html.escape(desc)}</div>' if desc else "",
@@ -284,13 +523,15 @@ def _render_core_action_card(
             "</div>",
             "</div>",
             change_banner_html,
+            divergence_html,
             '<div class="action-meta-strip">',
-            f'<span class="action-meta-item">Shares: <strong>{html.escape(_fmt_qty(qty))}</strong></span>',
-            f'<span class="action-meta-item">Avg Cost: <strong>{html.escape(_fmt_currency(avg_cost))}</strong></span>',
+            f'<span class="action-meta-item">Total Shares: <strong>{html.escape(_fmt_qty(qty))}</strong></span>',
+            f'<span class="action-meta-item">Wtd Avg Cost: <strong>{html.escape(_fmt_currency(avg_cost))}</strong></span>',
             f'<span class="action-meta-item">Mkt Value: <strong>{html.escape(mv_str)}</strong></span>',
-            f'<span class="action-meta-item">P/L: <strong>{html.escape(pl_str)}</strong></span>',
-            f'<span class="action-meta-item action-meta-muted">Accts: {html.escape(accounts_str)}</span>',
+            f'<span class="action-meta-item">Total P/L: <strong>{html.escape(pl_str)}</strong></span>',
+            f'<span class="action-meta-item action-meta-muted">{html.escape(accounts_str)}</span>',
             "</div>",
+            multi_acct_html,
             '<div class="action-meta-strip">',
             f'<span class="action-meta-item">Trend: <strong>{html.escape(trend_str)}</strong></span>',
             f'<span class="action-meta-item">50 SMA: <strong>{html.escape(sma50_str)}</strong></span>',
@@ -298,7 +539,6 @@ def _render_core_action_card(
             f'<span class="action-meta-item">RSI(14): <strong>{html.escape(rsi_str)}</strong></span>',
             f'<span class="action-meta-item">ADX(14): <strong>{html.escape(adx_str)}</strong></span>',
             f'<span class="action-meta-item">Earnings: <strong>{html.escape(str(earnings_str))}</strong></span>',
-            '<span class="action-meta-item action-meta-muted">Health Score: <em>Coming Soon</em></span>',
             "</div>",
             '<div class="zone-strip">',
             '<div class="zone-box zone-floor">',
@@ -317,19 +557,19 @@ def _render_core_action_card(
             f'<span class="zone-box-sub">{html.escape(trend_str)}</span>',
             "</div>",
             '<div class="zone-box">',
-            '<span class="zone-box-label">Optional Trim Zone</span>',
-            f'<span class="zone-box-value">{html.escape(trim_val)}</span>',
-            f'<span class="zone-box-sub">{html.escape(zones.trim_zone_label)}</span>',
+            f'<span class="zone-box-label">{html.escape(fourth_label)}</span>',
+            f'<span class="zone-box-value">{html.escape(fourth_val)}</span>',
+            f'<span class="zone-box-sub">{html.escape(fourth_sub)}</span>',
             "</div>",
             "</div>",
             '<div class="action-plan-grid">',
             '<div class="action-plan-box">',
-            '<div class="action-plan-title">📌 Current Position Plan</div>',
-            f"<div>{html.escape(evaluation.position_plan)}</div>",
+            '<div class="action-plan-title">📌 Pass 3 Position Plan</div>',
+            f"<div>{html.escape(eff_plan_text)}</div>",
             "</div>",
             '<div class="action-plan-box">',
             '<div class="action-plan-title">🔭 Forward-Looking Add Note</div>',
-            f"<div>{html.escape(evaluation.forward_add_note)}</div>",
+            f"<div>{html.escape(pass2.forward_add_note)}</div>",
             "</div>",
             "</div>",
             "</div>",
@@ -344,20 +584,37 @@ def _render_momentum_action_card(
     quant_res: Optional[QuantRatingResult],
     tech: Optional[StockTechnicals],
     evaluation: MomentumEvaluation,
-    ack_eval: AckEvaluation,
+    pass1: Pass1QualityResult,
+    pass2: Pass2TechnicalResult,
+    acct_plans: List[AccountExecutionPlan],
+    acct_acks: Dict[int, AckEvaluation],
+    card_priority: str,
 ) -> None:
-    """Render a flat-HTML, non-truncating Momentum Action Card styled via assets/style.css."""
+    """Render a flat-HTML, non-truncating 3-Pass Momentum Action Card styled via assets/style.css."""
     sym = pos["symbol"]
     desc = pos.get("description") or ""
     qty = pos["total_quantity"]
     avg_cost = pos.get("avg_cost")
     total_basis = pos["total_basis"] if pos.get("has_basis") else None
-    accounts_str = ", ".join(pos.get("accounts") or [])
+    accounts_list = pos.get("accounts") or []
+    is_multi_acct = len(acct_plans) > 1
+    accounts_str = (
+        f"Account: {accounts_list[0]}"
+        if len(accounts_list) == 1
+        else f"Accounts ({len(accounts_list)}): {', '.join(accounts_list)}"
+    )
     earnings_str = pos.get("earnings_date") or "—"
 
-    if evaluation.priority == PRIORITY_URGENT:
+    primary_plan = min(
+        acct_plans,
+        key=lambda ap: PRIORITY_SORT_ORDER.get(ap.priority, 9),
+    ) if acct_plans else None
+    eff_badge = primary_plan.status_badge if primary_plan else evaluation.status_badge
+    eff_plan_text = primary_plan.position_plan if primary_plan else evaluation.position_plan
+
+    if card_priority == PRIORITY_URGENT:
         card_cls, badge_cls = "priority-urgent", "urgent"
-    elif evaluation.priority == PRIORITY_OPPORTUNITY:
+    elif card_priority == PRIORITY_OPPORTUNITY:
         card_cls, badge_cls = "priority-opportunity", "opportunity"
     else:
         card_cls, badge_cls = "priority-on-track", "on-track"
@@ -373,23 +630,46 @@ def _render_momentum_action_card(
     pl_str = _compute_pl_display(qty, total_basis, quote)
 
     quant_cls, quant_badge_text = classify_quant_rating(quant_res)
+    pass_badges_html = _build_pass_badges_html(pass1, pass2)
 
+    needs_update_reasons = [
+        f"{ap.account_number}: {acct_acks[ap.account_id].reason}"
+        for ap in acct_plans
+        if ap.account_id in acct_acks
+        and acct_acks[ap.account_id].status == ACK_NEEDS_UPDATE
+        and acct_acks[ap.account_id].reason
+    ]
+    any_needs_update = any(a.status == ACK_NEEDS_UPDATE for a in acct_acks.values())
     changed_badge_html = ""
     change_banner_html = ""
-    if ack_eval.status == ACK_NEEDS_UPDATE:
+    if any_needs_update:
         changed_badge_html = '<span class="action-badge changed">🔔 Order Needs Update</span>'
-        if ack_eval.reason:
+        if needs_update_reasons:
             change_banner_html = (
                 f'<div class="action-change-banner">🔔 <strong>Order Needs Update:</strong> '
-                f'{html.escape(ack_eval.reason)}</div>'
+                f'{html.escape(" | ".join(needs_update_reasons))}</div>'
             )
 
-    order_banner_cls = "urgent-order" if evaluation.priority == PRIORITY_URGENT else ""
-    order_banner_html = (
-        f'<div class="order-callout-banner {order_banner_cls}">'
-        f'<strong>📋 Recommended Broker Order ({html.escape(evaluation.order_type)}):</strong> '
-        f'{html.escape(evaluation.recommended_order_summary)}</div>'
-    )
+    divergence_html = ""
+    if pass1.divergence_warning:
+        divergence_html = f'<div class="divergence-banner">{html.escape(pass1.divergence_warning)}</div>'
+
+    order_banner_cls = "urgent-order" if card_priority == PRIORITY_URGENT else ""
+    if is_multi_acct:
+        confirmed_cnt = sum(1 for a in acct_acks.values() if a.status == ACK_ACTIVE)
+        order_banner_html = (
+            f'<div class="order-callout-banner {order_banner_cls}">'
+            f'<strong>📋 Multi-Account Execution ({confirmed_cnt}/{len(acct_plans)} accounts confirmed):</strong> '
+            "Review each account's tailored broker order and confirm individually below.</div>"
+        )
+    else:
+        ord_type = primary_plan.order_type if primary_plan else evaluation.order_type
+        ord_summary = primary_plan.recommended_order_summary if primary_plan else evaluation.recommended_order_summary
+        order_banner_html = (
+            f'<div class="order-callout-banner {order_banner_cls}">'
+            f'<strong>📋 Recommended Broker Order ({html.escape(ord_type)}):</strong> '
+            f'{html.escape(ord_summary)}</div>'
+        )
 
     trend_str = tech.trend_label if (tech and tech.is_available) else "Indicators Unavailable"
     ema20_str = _fmt_currency(tech.ema_20) if (tech and tech.is_available) else "—"
@@ -403,12 +683,25 @@ def _render_momentum_action_card(
         macd_str = "Bullish" if tech.macd_line >= tech.macd_signal else "Bearish"
 
     zones = evaluation.zones
-    stop_val = _fmt_currency(zones.stop_price) if zones.stop_price is not None else "—"
+    eff_stop = (primary_plan.trigger_price if primary_plan and primary_plan.trigger_price is not None else zones.stop_price)
+    stop_val = _fmt_currency(eff_stop) if eff_stop is not None else "—"
     if zones.buy_zone_low is not None and zones.buy_zone_high is not None:
         buy_val = f"${zones.buy_zone_low:,.2f} – ${zones.buy_zone_high:,.2f}"
     else:
         buy_val = "—"
-    next_tier_val = _fmt_currency(zones.next_tier_price) if zones.next_tier_price is not None else "—"
+
+    if (
+        primary_plan is not None
+        and primary_plan.rule_name in ("MOMENTUM_DOWNSIDE_PLAN", "MOMENTUM_QUALITY_BREAKDOWN")
+        and pass2.bounce_target_price is not None
+    ):
+        fourth_label = "Bounce Trim Target"
+        fourth_val = _fmt_currency(pass2.bounce_target_price)
+        fourth_sub = pass2.bounce_target_label
+    else:
+        fourth_label = "Next Profit Tier"
+        fourth_val = _fmt_currency(zones.next_tier_price) if zones.next_tier_price is not None else "—"
+        fourth_sub = zones.next_tier_label
 
     card_html = "".join(
         [
@@ -417,8 +710,9 @@ def _render_momentum_action_card(
             '<div class="action-card-ident">',
             '<div class="action-card-title-row">',
             f'<span class="action-card-symbol">{html.escape(sym)}</span>',
-            f'<span class="action-badge {badge_cls}">{html.escape(evaluation.status_badge)}</span>',
+            f'<span class="action-badge {badge_cls}">{html.escape(eff_badge)}</span>',
             f'<span class="action-badge {quant_cls}">{html.escape(quant_badge_text)}</span>',
+            pass_badges_html,
             changed_badge_html,
             "</div>",
             f'<div class="action-card-desc">{html.escape(desc)}</div>' if desc else "",
@@ -430,13 +724,14 @@ def _render_momentum_action_card(
             "</div>",
             "</div>",
             change_banner_html,
+            divergence_html,
             order_banner_html,
             '<div class="action-meta-strip">',
-            f'<span class="action-meta-item">Shares: <strong>{html.escape(_fmt_qty(qty))}</strong></span>',
-            f'<span class="action-meta-item">Avg Cost: <strong>{html.escape(_fmt_currency(avg_cost))}</strong></span>',
+            f'<span class="action-meta-item">Total Shares: <strong>{html.escape(_fmt_qty(qty))}</strong></span>',
+            f'<span class="action-meta-item">Wtd Avg Cost: <strong>{html.escape(_fmt_currency(avg_cost))}</strong></span>',
             f'<span class="action-meta-item">Mkt Value: <strong>{html.escape(mv_str)}</strong></span>',
-            f'<span class="action-meta-item">P/L: <strong>{html.escape(pl_str)}</strong></span>',
-            f'<span class="action-meta-item action-meta-muted">Accts: {html.escape(accounts_str)}</span>',
+            f'<span class="action-meta-item">Total P/L: <strong>{html.escape(pl_str)}</strong></span>',
+            f'<span class="action-meta-item action-meta-muted">{html.escape(accounts_str)}</span>',
             "</div>",
             '<div class="action-meta-strip">',
             f'<span class="action-meta-item">Trend: <strong>{html.escape(trend_str)}</strong></span>',
@@ -465,15 +760,15 @@ def _render_momentum_action_card(
             f'<span class="zone-box-sub">{html.escape(trend_str)}</span>',
             "</div>",
             '<div class="zone-box">',
-            '<span class="zone-box-label">Next Profit Tier</span>',
-            f'<span class="zone-box-value">{html.escape(next_tier_val)}</span>',
-            f'<span class="zone-box-sub">{html.escape(zones.next_tier_label)}</span>',
+            f'<span class="zone-box-label">{html.escape(fourth_label)}</span>',
+            f'<span class="zone-box-value">{html.escape(fourth_val)}</span>',
+            f'<span class="zone-box-sub">{html.escape(fourth_sub)}</span>',
             "</div>",
             "</div>",
             '<div class="action-plan-grid">',
             '<div class="action-plan-box">',
-            '<div class="action-plan-title">📌 Broker Order &amp; Risk Plan</div>',
-            f"<div>{html.escape(evaluation.position_plan)}</div>",
+            '<div class="action-plan-title">📌 Pass 3 Broker Order &amp; Risk Plan</div>',
+            f"<div>{html.escape(eff_plan_text)}</div>",
             "</div>",
             '<div class="action-plan-box">',
             '<div class="action-plan-title">🔭 Forward-Looking Add Note</div>',
@@ -530,7 +825,9 @@ try:
 
     stmt = (
         select(
+            BrokerageAccounts.id.label("account_id"),
             BrokerageAccounts.account_number,
+            BrokerageAccounts.tax_treatment,
             PortfolioSnapshots.symbol,
             PortfolioSnapshots.asset_type,
             PortfolioSnapshots.description,
@@ -595,6 +892,10 @@ try:
 
     quant_status = quant_service.get_ratings_status()
     user_categories = strategy_service.get_user_categories(current_user_id)
+    user_convictions = strategy_service.get_all_user_convictions(current_user_id)
+
+    market_regime = _get_cached_market_regime(market_service, force_refresh=force_refresh_all)
+    _render_market_regime_strip(market_regime)
 
     live_quotes: Dict[str, PriceQuote] = {}
     quant_ratings: Dict[str, QuantRatingResult] = {}
@@ -892,17 +1193,55 @@ try:
                 live_p = quote.price if (quote is not None and quote.is_available) else None
                 q_res = quant_ratings.get(sym)
                 tech = all_technicals.get(sym)
+                conv = user_convictions.get(sym)
 
+                pass1 = evaluate_pass1_quality(
+                    symbol=sym,
+                    live_price=live_p,
+                    technicals=tech,
+                    quant_rating_result=q_res,
+                    market_regime=market_regime,
+                    conviction=conv,
+                )
+                pass2 = evaluate_pass2_technicals(
+                    symbol=sym,
+                    live_price=live_p,
+                    technicals=tech,
+                    bucket=BUCKET_CORE,
+                )
                 evaluation = evaluate_core_position(
                     symbol=sym,
                     live_price=live_p,
                     technicals=tech,
                     quant_rating_result=q_res,
                 )
+                acct_plans = [
+                    evaluate_pass3_account_execution(
+                        symbol=sym,
+                        bucket=BUCKET_CORE,
+                        live_price=live_p,
+                        account_pos=ap_in,
+                        technicals=tech,
+                        pass1=pass1,
+                        pass2=pass2,
+                        quant_rating_result=q_res,
+                        market_regime=market_regime,
+                    )
+                    for ap_in in pos.get("account_positions", [])
+                ]
+                primary_plan = (
+                    min(acct_plans, key=lambda ap: PRIORITY_SORT_ORDER.get(ap.priority, 9))
+                    if acct_plans
+                    else None
+                )
+                card_priority = primary_plan.priority if primary_plan else evaluation.priority
+                card_rule = primary_plan.rule_name if primary_plan else evaluation.rule_name
+                card_trigger = primary_plan.trigger_price if primary_plan else evaluation.trigger_price
+
                 ack_eval = evaluate_acknowledgement_state(
                     ack_row=active_core_acks.get(sym),
-                    current_rule_name=evaluation.rule_name,
-                    current_trigger_price=evaluation.trigger_price,
+                    current_rule_name=card_rule,
+                    current_trigger_price=card_trigger,
                 )
                 core_cards.append(
                     {
@@ -912,13 +1251,19 @@ try:
                         "quant": q_res,
                         "tech": tech,
                         "eval": evaluation,
+                        "pass1": pass1,
+                        "pass2": pass2,
+                        "acct_plans": acct_plans,
+                        "priority": card_priority,
+                        "rule_name": card_rule,
+                        "trigger_price": card_trigger,
                         "ack": ack_eval,
                     }
                 )
 
             core_cards.sort(
                 key=lambda item: (
-                    PRIORITY_SORT_ORDER.get(item["eval"].priority, 9),
+                    PRIORITY_SORT_ORDER.get(item["priority"], 9),
                     0 if item["ack"].status == ACK_NEEDS_UPDATE else 1,
                     item["symbol"],
                 )
@@ -927,9 +1272,9 @@ try:
             active_core_cards = [c for c in core_cards if c["ack"].status != ACK_ACTIVE]
             reviewed_core_cards = [c for c in core_cards if c["ack"].status == ACK_ACTIVE]
 
-            urgent_cnt = sum(1 for c in active_core_cards if c["eval"].priority == PRIORITY_URGENT)
-            opp_cnt = sum(1 for c in active_core_cards if c["eval"].priority == PRIORITY_OPPORTUNITY)
-            ok_cnt = sum(1 for c in active_core_cards if c["eval"].priority == PRIORITY_ON_TRACK)
+            urgent_cnt = sum(1 for c in active_core_cards if c["priority"] == PRIORITY_URGENT)
+            opp_cnt = sum(1 for c in active_core_cards if c["priority"] == PRIORITY_OPPORTUNITY)
+            ok_cnt = sum(1 for c in active_core_cards if c["priority"] == PRIORITY_ON_TRACK)
             reviewed_cnt = len(reviewed_core_cards)
 
             if "core_active_view" not in st.session_state:
@@ -997,7 +1342,7 @@ try:
             elif active_core_view == "ALL_ACTIVE":
                 visible_core = active_core_cards
             else:
-                visible_core = [c for c in active_core_cards if c["eval"].priority == active_core_view]
+                visible_core = [c for c in active_core_cards if c["priority"] == active_core_view]
 
             if not visible_core:
                 if active_core_view == "ALL_ACTIVE" and reviewed_cnt > 0:
@@ -1014,7 +1359,7 @@ try:
                     (PRIORITY_ON_TRACK, "✅ Healthy Core Hold"),
                 ]
                 for prio_key, section_title in core_sections:
-                    group_items = [it for it in visible_core if it["eval"].priority == prio_key]
+                    group_items = [it for it in visible_core if it["priority"] == prio_key]
                     if not group_items:
                         continue
                     st.markdown(f"#### {section_title} ({len(group_items)})")
@@ -1030,6 +1375,9 @@ try:
                             tech=item["tech"],
                             evaluation=ev,
                             ack_eval=ack,
+                            pass1=item["pass1"],
+                            pass2=item["pass2"],
+                            acct_plans=item["acct_plans"],
                         )
 
                         c_btn1, c_btn2, c_btn3, _c_sp = st.columns([1.8, 1.3, 1.5, 1.4])
@@ -1055,8 +1403,8 @@ try:
                                         symbol=sym,
                                         bucket=BUCKET_CORE,
                                         action_type="REVIEWED",
-                                        rule_name=ev.rule_name,
-                                        recommended_price=ev.trigger_price,
+                                        rule_name=item["rule_name"],
+                                        recommended_price=item["trigger_price"],
                                         details=ev.status_badge,
                                         snooze_days=DEFAULT_REVIEW_SNOOZE_DAYS,
                                     )
@@ -1098,7 +1446,7 @@ try:
                 "No holdings are assigned to **Momentum** yet. Assign active positions in the **📋 All Holdings** tab."
             )
         else:
-            active_mom_acks = strategy_service.get_active_acknowledgements(
+            active_mom_acct_acks = strategy_service.get_active_account_acknowledgements(
                 user_id=current_user_id,
                 bucket=BUCKET_MOMENTUM,
             )
@@ -1110,7 +1458,22 @@ try:
                 live_p = quote.price if (quote is not None and quote.is_available) else None
                 q_res = quant_ratings.get(sym)
                 tech = all_technicals.get(sym)
+                conv = user_convictions.get(sym)
 
+                pass1 = evaluate_pass1_quality(
+                    symbol=sym,
+                    live_price=live_p,
+                    technicals=tech,
+                    quant_rating_result=q_res,
+                    market_regime=market_regime,
+                    conviction=conv,
+                )
+                pass2 = evaluate_pass2_technicals(
+                    symbol=sym,
+                    live_price=live_p,
+                    technicals=tech,
+                    bucket=BUCKET_MOMENTUM,
+                )
                 evaluation = evaluate_momentum_position(
                     symbol=sym,
                     live_price=live_p,
@@ -1118,11 +1481,44 @@ try:
                     technicals=tech,
                     quant_rating_result=q_res,
                 )
-                ack_eval = evaluate_acknowledgement_state(
-                    ack_row=active_mom_acks.get(sym),
-                    current_rule_name=evaluation.rule_name,
-                    current_trigger_price=evaluation.trigger_price,
+                acct_plans = [
+                    evaluate_pass3_account_execution(
+                        symbol=sym,
+                        bucket=BUCKET_MOMENTUM,
+                        live_price=live_p,
+                        account_pos=ap_in,
+                        technicals=tech,
+                        pass1=pass1,
+                        pass2=pass2,
+                        quant_rating_result=q_res,
+                        market_regime=market_regime,
+                    )
+                    for ap_in in pos.get("account_positions", [])
+                ]
+
+                acct_acks: Dict[int, AckEvaluation] = {}
+                for ap in acct_plans:
+                    ack_row = active_mom_acct_acks.get((sym, ap.account_id))
+                    if ack_row is None and len(acct_plans) == 1:
+                        # Gracefully recognize pre-Part-2 symbol-level acknowledgement for single-account holdings
+                        ack_row = active_mom_acct_acks.get((sym, None))
+                    acct_acks[ap.account_id] = evaluate_acknowledgement_state(
+                        ack_row=ack_row,
+                        current_rule_name=ap.rule_name,
+                        current_trigger_price=ap.trigger_price,
+                    )
+
+                card_priority = (
+                    min(
+                        (ap.priority for ap in acct_plans),
+                        key=lambda p: PRIORITY_SORT_ORDER.get(p, 9),
+                    )
+                    if acct_plans
+                    else evaluation.priority
                 )
+                all_placed = bool(acct_acks) and all(a.status == ACK_ACTIVE for a in acct_acks.values())
+                any_needs_update = any(a.status == ACK_NEEDS_UPDATE for a in acct_acks.values())
+
                 mom_cards.append(
                     {
                         "symbol": sym,
@@ -1131,24 +1527,30 @@ try:
                         "quant": q_res,
                         "tech": tech,
                         "eval": evaluation,
-                        "ack": ack_eval,
+                        "pass1": pass1,
+                        "pass2": pass2,
+                        "acct_plans": acct_plans,
+                        "acct_acks": acct_acks,
+                        "priority": card_priority,
+                        "all_placed": all_placed,
+                        "any_needs_update": any_needs_update,
                     }
                 )
 
             mom_cards.sort(
                 key=lambda item: (
-                    PRIORITY_SORT_ORDER.get(item["eval"].priority, 9),
-                    0 if item["ack"].status == ACK_NEEDS_UPDATE else 1,
+                    PRIORITY_SORT_ORDER.get(item["priority"], 9),
+                    0 if item["any_needs_update"] else 1,
                     item["symbol"],
                 )
             )
 
-            active_mom_cards = [c for c in mom_cards if c["ack"].status != ACK_ACTIVE]
-            placed_mom_cards = [c for c in mom_cards if c["ack"].status == ACK_ACTIVE]
+            active_mom_cards = [c for c in mom_cards if not c["all_placed"]]
+            placed_mom_cards = [c for c in mom_cards if c["all_placed"]]
 
-            m_urgent = sum(1 for c in active_mom_cards if c["eval"].priority == PRIORITY_URGENT)
-            m_ratchet = sum(1 for c in active_mom_cards if c["eval"].priority == PRIORITY_OPPORTUNITY)
-            m_active = sum(1 for c in active_mom_cards if c["eval"].priority == PRIORITY_ON_TRACK)
+            m_urgent = sum(1 for c in active_mom_cards if c["priority"] == PRIORITY_URGENT)
+            m_ratchet = sum(1 for c in active_mom_cards if c["priority"] == PRIORITY_OPPORTUNITY)
+            m_active = sum(1 for c in active_mom_cards if c["priority"] == PRIORITY_ON_TRACK)
             m_placed = len(placed_mom_cards)
 
             if "mom_active_view" not in st.session_state:
@@ -1218,7 +1620,7 @@ try:
             elif active_mom_view == "ALL_ACTIVE":
                 visible_mom = active_mom_cards
             else:
-                visible_mom = [c for c in active_mom_cards if c["eval"].priority == active_mom_view]
+                visible_mom = [c for c in active_mom_cards if c["priority"] == active_mom_view]
 
             if not visible_mom:
                 if active_mom_view == "ALL_ACTIVE" and m_placed > 0:
@@ -1235,14 +1637,15 @@ try:
                     (PRIORITY_ON_TRACK, "🛡️ Active Protection"),
                 ]
                 for prio_key, section_title in mom_sections:
-                    group_items = [it for it in visible_mom if it["eval"].priority == prio_key]
+                    group_items = [it for it in visible_mom if it["priority"] == prio_key]
                     if not group_items:
                         continue
                     st.markdown(f"#### {section_title} ({len(group_items)})")
                     for item in group_items:
                         sym = item["symbol"]
                         ev: MomentumEvaluation = item["eval"]
-                        ack: AckEvaluation = item["ack"]
+                        acct_plans: List[AccountExecutionPlan] = item["acct_plans"]
+                        acct_acks: Dict[int, AckEvaluation] = item["acct_acks"]
 
                         _render_momentum_action_card(
                             pos=item["pos"],
@@ -1250,64 +1653,172 @@ try:
                             quant_res=item["quant"],
                             tech=item["tech"],
                             evaluation=ev,
-                            ack_eval=ack,
+                            pass1=item["pass1"],
+                            pass2=item["pass2"],
+                            acct_plans=acct_plans,
+                            acct_acks=acct_acks,
+                            card_priority=item["priority"],
                         )
 
-                        # Footer: Primary "Confirm Order Placed at Broker" + Details + Move to Core
-                        was_placed = ack.status == ACK_ACTIVE
-                        m_btn1, m_btn2, m_btn3, m_meta = st.columns([2.2, 1.1, 1.4, 1.3])
-                        with m_btn1:
-                            if was_placed:
-                                if st.button(
-                                    f"↩️ Undo Order Placed ({ack.acknowledged_at_et_str[:10]})",
-                                    key=f"mom_order_undo_{sym}",
-                                    use_container_width=True,
-                                ):
-                                    strategy_service.clear_acknowledged_action(
-                                        current_user_id, sym, BUCKET_MOMENTUM
-                                    )
-                                    st.rerun()
-                            else:
-                                if st.button(
-                                    "✅ Confirm Order Placed at Broker",
-                                    type="primary",
-                                    key=f"mom_order_confirm_{sym}",
-                                    use_container_width=True,
-                                ):
-                                    strategy_service.mark_action_acknowledged(
-                                        user_id=current_user_id,
-                                        symbol=sym,
-                                        bucket=BUCKET_MOMENTUM,
-                                        action_type="ORDER_PLACED",
-                                        rule_name=ev.rule_name,
-                                        recommended_price=ev.trigger_price,
-                                        details=ev.recommended_order_summary,
-                                        snooze_days=DEFAULT_REVIEW_SNOOZE_DAYS,
-                                    )
-                                    st.rerun()
-                        with m_btn2:
-                            if st.button(
-                                "🔎 Details",
-                                key=f"mom_detail_{sym}",
-                                use_container_width=True,
-                            ):
-                                st.session_state["selected_detail_symbol"] = sym
-                                st.query_params["symbol"] = sym
-                                st.switch_page("pages/6_Stock_Detail.py")
-                        with m_btn3:
-                            if st.button(
-                                "🏛️ Move to Core",
-                                key=f"mom_to_core_{sym}",
-                                use_container_width=True,
-                            ):
-                                strategy_service.set_user_category(current_user_id, sym, BUCKET_CORE)
-                                st.session_state["portfolio_flash_msg"] = (
-                                    f"Moved **{sym}** from Momentum → Core."
+                        # Per-Account Execution Rows when held in 2+ accounts
+                        if len(acct_plans) > 1:
+                            for ap in acct_plans:
+                                ap_ack = acct_acks[ap.account_id]
+                                ap_placed = ap_ack.status == ACK_ACTIVE
+                                row_cls = "acct-done" if ap_placed else ("acct-urgent" if ap.priority == PRIORITY_URGENT else "")
+                                ap_gain_txt = f"{ap.gain_pct:+.1f}%" if ap.gain_pct is not None else "—"
+                                tax_lbl = _format_tax_label(ap.tax_treatment)
+                                ap_upd_txt = (
+                                    f' · <span class="action-badge changed">🔔 {html.escape(ap_ack.reason or "Update")}</span>'
+                                    if ap_ack.status == ACK_NEEDS_UPDATE
+                                    else ""
                                 )
-                                st.rerun()
-                        with m_meta:
-                            if was_placed:
-                                st.caption(f"✅ Placed: {ack.acknowledged_at_et_str}")
+                                ac_left, ac_right = st.columns([3.4, 1.6])
+                                with ac_left:
+                                    st.markdown(
+                                        "".join(
+                                            [
+                                                f'<div class="acct-exec-row {row_cls}">',
+                                                '<div class="acct-exec-top">',
+                                                f'<strong>{html.escape(ap.account_number)}</strong>',
+                                                f'<span class="acct-tax-pill">{html.escape(tax_lbl)}</span>',
+                                                f'<span>Shares: <strong>{html.escape(_fmt_qty(ap.quantity))}</strong></span>',
+                                                f'<span>Avg Cost: <strong>{html.escape(_fmt_currency(ap.avg_cost))}</strong></span>',
+                                                f'<span>P/L: <strong>{html.escape(ap_gain_txt)}</strong></span>',
+                                                ap_upd_txt,
+                                                "</div>",
+                                                f'<div class="acct-exec-order"><strong>{html.escape(ap.order_type)}:</strong> {html.escape(ap.recommended_order_summary)}</div>',
+                                                "</div>",
+                                            ]
+                                        ),
+                                        unsafe_allow_html=True,
+                                    )
+                                with ac_right:
+                                    if ap_placed:
+                                        if st.button(
+                                            f"↩️ Undo ({ap.account_number})",
+                                            key=f"mom_acct_undo_{sym}_{ap.account_id}",
+                                            use_container_width=True,
+                                        ):
+                                            strategy_service.clear_acknowledged_action(
+                                                current_user_id,
+                                                sym,
+                                                BUCKET_MOMENTUM,
+                                                account_id=ap.account_id,
+                                            )
+                                            st.rerun()
+                                    else:
+                                        if st.button(
+                                            f"✅ Confirm ({ap.account_number})",
+                                            type="primary",
+                                            key=f"mom_acct_confirm_{sym}_{ap.account_id}",
+                                            use_container_width=True,
+                                        ):
+                                            strategy_service.mark_action_acknowledged(
+                                                user_id=current_user_id,
+                                                symbol=sym,
+                                                bucket=BUCKET_MOMENTUM,
+                                                action_type="ORDER_PLACED",
+                                                rule_name=ap.rule_name,
+                                                recommended_price=ap.trigger_price,
+                                                details=f"[{ap.account_number}] {ap.recommended_order_summary}",
+                                                snooze_days=DEFAULT_REVIEW_SNOOZE_DAYS,
+                                                account_id=ap.account_id,
+                                            )
+                                            st.rerun()
+
+                            m_btn2, m_btn3, _m_sp = st.columns([1.3, 1.5, 3.2])
+                            with m_btn2:
+                                if st.button(
+                                    "🔎 Details",
+                                    key=f"mom_detail_{sym}",
+                                    use_container_width=True,
+                                ):
+                                    st.session_state["selected_detail_symbol"] = sym
+                                    st.query_params["symbol"] = sym
+                                    st.switch_page("pages/6_Stock_Detail.py")
+                            with m_btn3:
+                                if st.button(
+                                    "🏛️ Move to Core",
+                                    key=f"mom_to_core_{sym}",
+                                    use_container_width=True,
+                                ):
+                                    strategy_service.set_user_category(current_user_id, sym, BUCKET_CORE)
+                                    st.session_state["portfolio_flash_msg"] = (
+                                        f"Moved **{sym}** from Momentum → Core."
+                                    )
+                                    st.rerun()
+                        else:
+                            # Single-account clean footer tied to its account_id
+                            single_ap = acct_plans[0] if acct_plans else None
+                            single_acct_id = single_ap.account_id if single_ap else None
+                            single_ack = (
+                                acct_acks.get(single_acct_id, AckEvaluation(status="UNREVIEWED"))
+                                if single_acct_id is not None
+                                else AckEvaluation(status="UNREVIEWED")
+                            )
+                            was_placed = single_ack.status == ACK_ACTIVE
+                            m_btn1, m_btn2, m_btn3, m_meta = st.columns([2.2, 1.1, 1.4, 1.3])
+                            with m_btn1:
+                                if was_placed:
+                                    if st.button(
+                                        f"↩️ Undo Order Placed ({single_ack.acknowledged_at_et_str[:10]})",
+                                        key=f"mom_order_undo_{sym}",
+                                        use_container_width=True,
+                                    ):
+                                        strategy_service.clear_acknowledged_action(
+                                            current_user_id,
+                                            sym,
+                                            BUCKET_MOMENTUM,
+                                            account_id=single_acct_id,
+                                        )
+                                        # Also clear any legacy symbol-level row if present
+                                        strategy_service.clear_acknowledged_action(
+                                            current_user_id, sym, BUCKET_MOMENTUM
+                                        )
+                                        st.rerun()
+                                else:
+                                    if st.button(
+                                        "✅ Confirm Order Placed at Broker",
+                                        type="primary",
+                                        key=f"mom_order_confirm_{sym}",
+                                        use_container_width=True,
+                                    ):
+                                        strategy_service.mark_action_acknowledged(
+                                            user_id=current_user_id,
+                                            symbol=sym,
+                                            bucket=BUCKET_MOMENTUM,
+                                            action_type="ORDER_PLACED",
+                                            rule_name=single_ap.rule_name if single_ap else ev.rule_name,
+                                            recommended_price=single_ap.trigger_price if single_ap else ev.trigger_price,
+                                            details=single_ap.recommended_order_summary if single_ap else ev.recommended_order_summary,
+                                            snooze_days=DEFAULT_REVIEW_SNOOZE_DAYS,
+                                            account_id=single_acct_id,
+                                        )
+                                        st.rerun()
+                            with m_btn2:
+                                if st.button(
+                                    "🔎 Details",
+                                    key=f"mom_detail_{sym}",
+                                    use_container_width=True,
+                                ):
+                                    st.session_state["selected_detail_symbol"] = sym
+                                    st.query_params["symbol"] = sym
+                                    st.switch_page("pages/6_Stock_Detail.py")
+                            with m_btn3:
+                                if st.button(
+                                    "🏛️ Move to Core",
+                                    key=f"mom_to_core_{sym}",
+                                    use_container_width=True,
+                                ):
+                                    strategy_service.set_user_category(current_user_id, sym, BUCKET_CORE)
+                                    st.session_state["portfolio_flash_msg"] = (
+                                        f"Moved **{sym}** from Momentum → Core."
+                                    )
+                                    st.rerun()
+                            with m_meta:
+                                if was_placed:
+                                    st.caption(f"✅ Placed: {single_ack.acknowledged_at_et_str}")
                         st.markdown("")
 
     # ==========================================================

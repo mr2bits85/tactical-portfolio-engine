@@ -45,7 +45,9 @@ The previous iteration of this app was over-engineered. We are doing a "Soft Res
   - Keeping Core & Momentum for now; revisit an optional long-term small/speculative bucket later if needed.
 
 ## Upcoming: Part 2 & Part 3 Enhancements
-- [ ] **Part 2 — 3-Pass Decision Engine & Multi-Account Execution:** Refactor into Pass 1 (Quality / Quant / RS vs. SPY / Expiring Conviction Divergence) → Pass 2 (Price Action & Zones) → Pass 3 (Per-Account Execution & Per-Account Order Placed tracking + future `tax_treatment` on `brokerage_accounts`).
+- [x] **Part 2 — 3-Pass Decision Engine, Multi-Account Execution & Market Context:**
+  - Refactored into Pass 1 (Quality / Quant / `RS vs. SPY` / Expiring 30-day User Conviction with `⚡ Conviction vs. Market Divergence` anti-echo-chamber warning) → Pass 2 (Technical Posture & explicit dollar `Bounce / Trim Target` + Buy/Floor Zones) → Pass 3 (Per-Account Execution & independent per-account `ORDER_PLACED` tracking via `recommendation_actions.account_id` + auto-inferred `brokerage_accounts.tax_treatment`).
+  - Added lightweight **Market Regime Context Strip** (`SPY`, `IWM`, `^VIX`) on Portfolio and live **Pass 1/2 Readout + 30-day Expiring Conviction control** on Stock Detail (`pages/6_Stock_Detail.py`).
 - [ ] **Part 3 — Market Breadth Oscillator, Factor Grades & Discovery Watchlists:** Persist MarketEdge Oscillator & Recovery Confidence Score in `market_regime` (manual scan / scheduled job), ingest Seeking Alpha Factor Grades, and build Discovery Watchlists & Next-Dollar Ranking.
 
 ## Phase 5: Options Strategy Engine (Future Vision)

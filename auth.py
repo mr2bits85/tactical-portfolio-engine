@@ -149,3 +149,48 @@ def get_or_create_user_record(session, email: str):
     session.refresh(user)
     logger.info(f"Auto-provisioned new user '{clean_email}' (id={user.id}, role='user')")
     return user
+
+
+def _get_configured_dev_email() -> Optional[str]:
+    """Read DEV_USER_EMAIL from Streamlit secrets or environment variables."""
+    dev_email = None
+    if _streamlit_available and hasattr(st, "secrets"):
+        try:
+            dev_email = st.secrets.get("DEV_USER_EMAIL")
+        except Exception:
+            dev_email = None
+    if not dev_email:
+        dev_email = os.getenv("DEV_USER_EMAIL")
+    if dev_email and str(dev_email).strip():
+        return str(dev_email).strip().lower()
+    return None
+
+
+def is_local_dev_user(current_user: Optional[Dict[str, Any]]) -> bool:
+    """
+    Return True ONLY when running locally (never on Cloud Run / IAP) AND
+    signed in as the configured local DEV_USER_EMAIL test account.
+    """
+    if not current_user or not isinstance(current_user, dict):
+        return False
+
+    # Never allow in Google Cloud Run containers
+    if os.getenv("K_SERVICE"):
+        return False
+
+    # Never allow when an IAP authentication header is present
+    if _streamlit_available:
+        try:
+            if hasattr(st, "context") and hasattr(st.context, "headers"):
+                iap_header = st.context.headers.get("x-goog-authenticated-user-email")
+                if iap_header and str(iap_header).strip():
+                    return False
+        except Exception:
+            pass
+
+    dev_email = _get_configured_dev_email()
+    if not dev_email:
+        return False
+
+    current_email = (current_user.get("email") or "").strip().lower()
+    return bool(current_email) and current_email == dev_email

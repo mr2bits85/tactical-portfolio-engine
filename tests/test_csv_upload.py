@@ -227,6 +227,137 @@ class TestStateOverrideAndMultiUser(unittest.TestCase):
         self.assertEqual(a_syms, ["AMD"])
         self.assertEqual(b_syms, ["NVDA"])
 
+    def test_clear_user_portfolio_data_isolated_and_toggles(self):
+        from datetime import datetime, timezone
+        from data_processor import clear_user_portfolio_data
+        from models import RecommendationActions, UserTickerSettings
+
+        csv_a = "Symbol,Account,Quantity,Basis\nAAPL,ROTH IRA *3333,10,1500.00\nNVDA,Individual - TOD *1111,5,500.00\n"
+        csv_b = "Symbol,Account,Quantity,Basis\nMSFT,ROTH IRA *3333,20,4000.00\n"
+
+        execute_state_override(FidelityPortfolioParser.parse_csv(csv_a), self.session, user_id=self.user_a.id)
+        execute_state_override(FidelityPortfolioParser.parse_csv(csv_b), self.session, user_id=self.user_b.id)
+
+        now_utc = datetime.now(timezone.utc)
+        # Seed ticker settings & action logs for both users
+        self.session.add_all(
+            [
+                UserTickerSettings(
+                    user_id=self.user_a.id,
+                    symbol="AAPL",
+                    category="Core",
+                    conviction_score=5,
+                    conviction_updated_at=now_utc,
+                    notes="Keep this note",
+                ),
+                UserTickerSettings(
+                    user_id=self.user_a.id,
+                    symbol="NVDA",
+                    category="Momentum",
+                    conviction_score=4,
+                    conviction_updated_at=now_utc,
+                ),
+                UserTickerSettings(
+                    user_id=self.user_b.id,
+                    symbol="MSFT",
+                    category="Core",
+                    conviction_score=5,
+                    conviction_updated_at=now_utc,
+                ),
+                RecommendationActions(
+                    user_id=self.user_a.id,
+                    symbol="AAPL",
+                    bucket="Core",
+                    action_type="REVIEWED",
+                    is_active=True,
+                ),
+                RecommendationActions(
+                    user_id=self.user_b.id,
+                    symbol="MSFT",
+                    bucket="Core",
+                    action_type="REVIEWED",
+                    is_active=True,
+                ),
+            ]
+        )
+        self.session.commit()
+
+        # Wipe User A accounts/holdings + buckets, keeping convictions
+        res = clear_user_portfolio_data(
+            self.session,
+            user_id=self.user_a.id,
+            clear_buckets=True,
+            clear_convictions=False,
+        )
+        self.assertEqual(res["accounts_deleted"], 2)
+        self.assertEqual(res["positions_deleted"], 2)
+        self.assertEqual(res["actions_deleted"], 1)
+        self.assertEqual(res["buckets_cleared"], 2)
+        self.assertEqual(res["convictions_cleared"], 0)
+
+        # User A holdings/accounts gone, convictions & notes still intact
+        a_accts = self.session.execute(
+            select(BrokerageAccounts).where(BrokerageAccounts.user_id == self.user_a.id)
+        ).scalars().all()
+        self.assertEqual(len(a_accts), 0)
+
+        a_aapl = self.session.execute(
+            select(UserTickerSettings).where(
+                UserTickerSettings.user_id == self.user_a.id,
+                UserTickerSettings.symbol == "AAPL",
+            )
+        ).scalar_one()
+        self.assertEqual(a_aapl.category, "Unassigned")
+        self.assertEqual(a_aapl.conviction_score, 5)
+        self.assertEqual(a_aapl.notes, "Keep this note")
+
+        # Now also clear convictions for User A: NVDA row pruned, AAPL row kept for its note
+        res2 = clear_user_portfolio_data(
+            self.session,
+            user_id=self.user_a.id,
+            clear_buckets=False,
+            clear_convictions=True,
+        )
+        self.assertEqual(res2["convictions_cleared"], 2)
+        a_remaining = self.session.execute(
+            select(UserTickerSettings).where(UserTickerSettings.user_id == self.user_a.id)
+        ).scalars().all()
+        self.assertEqual([r.symbol for r in a_remaining], ["AAPL"])
+        self.assertIsNone(a_remaining[0].conviction_score)
+        self.assertEqual(a_remaining[0].notes, "Keep this note")
+
+        # User B completely untouched
+        b_syms = self.session.execute(
+            select(PortfolioSnapshots.symbol)
+            .join(BrokerageAccounts, BrokerageAccounts.id == PortfolioSnapshots.account_id)
+            .where(BrokerageAccounts.user_id == self.user_b.id)
+        ).scalars().all()
+        self.assertEqual(b_syms, ["MSFT"])
+        b_setting = self.session.execute(
+            select(UserTickerSettings).where(UserTickerSettings.user_id == self.user_b.id)
+        ).scalar_one()
+        self.assertEqual(b_setting.category, "Core")
+        self.assertEqual(b_setting.conviction_score, 5)
+        b_actions = self.session.execute(
+            select(RecommendationActions).where(RecommendationActions.user_id == self.user_b.id)
+        ).scalars().all()
+        self.assertEqual(len(b_actions), 1)
+
+    def test_is_local_dev_user_guard(self):
+        from unittest.mock import patch
+        import auth
+
+        with patch.dict(os.environ, {"DEV_USER_EMAIL": "local_tester@development.local"}, clear=False):
+            os.environ.pop("K_SERVICE", None)
+            with patch.object(auth, "_get_configured_dev_email", return_value="local_tester@development.local"):
+                self.assertTrue(auth.is_local_dev_user({"email": "local_tester@development.local"}))
+                self.assertFalse(auth.is_local_dev_user({"email": "realuser@gmail.com"}))
+                self.assertFalse(auth.is_local_dev_user(None))
+
+                # Must ALWAYS be False in Cloud Run (K_SERVICE set)
+                with patch.dict(os.environ, {"K_SERVICE": "tactical-portfolio-engine-run"}, clear=False):
+                    self.assertFalse(auth.is_local_dev_user({"email": "local_tester@development.local"}))
+
 
 if __name__ == "__main__":
     unittest.main()

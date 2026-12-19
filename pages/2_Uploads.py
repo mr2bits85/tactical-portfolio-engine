@@ -13,7 +13,7 @@ import streamlit as st
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from auth import get_current_user, get_or_create_user_record
+from auth import get_current_user, get_or_create_user_record, is_local_dev_user
 from csv_parser import (
     ASSET_CASH,
     ASSET_EQUITY,
@@ -21,7 +21,11 @@ from csv_parser import (
     FidelityPortfolioParser,
     ParsedPortfolioUpload,
 )
-from data_processor import execute_state_override, find_missing_user_accounts
+from data_processor import (
+    clear_user_portfolio_data,
+    execute_state_override,
+    find_missing_user_accounts,
+)
 from database import SessionLocal
 from quant_ratings_service import (
     QUANT_RATING_MAX_AGE_DAYS,
@@ -322,6 +326,64 @@ try:
                 if st.button("Back / Cancel", key="cancel_override_btn"):
                     _reset_portfolio_upload_state()
                     st.rerun()
+
+        # Local-Dev-Only Testing Utility: Wipe Local Test Account Portfolio
+        if is_local_dev_user(current_user):
+            st.markdown("---")
+            with st.expander("🧪 Local Dev Tools: Clear Test Portfolio", expanded=False):
+                dev_email_label = current_user.get("email", "local_tester@development.local")
+                st.caption(
+                    f"Visible **only** in local development for `{dev_email_label}` "
+                    "(automatically disabled on Cloud Run / IAP). "
+                    "Deletes brokerage accounts, holdings snapshots, and logged action acknowledgements "
+                    "for this local test user only."
+                )
+                wipe_buckets = st.checkbox(
+                    "Also clear Core / Momentum bucket assignments",
+                    value=False,
+                    key="dev_wipe_buckets_cb",
+                )
+                wipe_convictions = st.checkbox(
+                    "Also clear personal conviction ratings (1–5)",
+                    value=False,
+                    key="dev_wipe_convictions_cb",
+                )
+                confirm_wipe = st.checkbox(
+                    f"I confirm I want to wipe all portfolio accounts & holdings for {dev_email_label}",
+                    value=False,
+                    key="dev_wipe_confirm_cb",
+                )
+                if st.button(
+                    "🗑️ Clear Local Test Portfolio",
+                    type="primary",
+                    disabled=not confirm_wipe,
+                    key="dev_wipe_execute_btn",
+                ):
+                    try:
+                        wipe_res = clear_user_portfolio_data(
+                            session,
+                            user_id=current_user_id,
+                            clear_buckets=wipe_buckets,
+                            clear_convictions=wipe_convictions,
+                        )
+                        parts = [
+                            f"**{wipe_res['positions_deleted']}** holding(s)",
+                            f"**{wipe_res['accounts_deleted']}** account(s)",
+                            f"**{wipe_res['actions_deleted']}** logged action(s)",
+                        ]
+                        if wipe_buckets:
+                            parts.append(f"**{wipe_res['buckets_cleared']}** bucket assignment(s)")
+                        if wipe_convictions:
+                            parts.append(f"**{wipe_res['convictions_cleared']}** conviction(s)")
+                        st.session_state.upload_success_msg = (
+                            f"🧹 Cleared local test portfolio (`{dev_email_label}`): removed "
+                            + ", ".join(parts)
+                            + "."
+                        )
+                        _reset_portfolio_upload_state()
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Error clearing local test portfolio: {exc}")
 
     # ==========================================================
     # Tab 2: Seeking Alpha Quant Ratings Upload (Global Upsert)

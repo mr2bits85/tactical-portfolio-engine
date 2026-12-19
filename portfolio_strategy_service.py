@@ -73,6 +73,30 @@ FALLING_KNIFE_RSI: float = 30.0             # OR slope < 0 AND RSI < 30
 DEFAULT_REVIEW_SNOOZE_DAYS: int = 7
 TRIGGER_CHANGE_THRESHOLD_PCT: float = 2.0
 
+# Expiring User Conviction & Relative Strength vs. SPY thresholds (Part 2)
+CONVICTION_MAX_AGE_DAYS: int = 30
+CONVICTION_LABELS: Dict[int, str] = {
+    1: "1 — Bearish / Exit",
+    2: "2 — Low Conviction",
+    3: "3 — Moderate / Hold",
+    4: "4 — High Conviction",
+    5: "5 — Highest Conviction",
+}
+RS_OUTPERFORM_THRESHOLD_PCT: float = 2.0
+RS_LAG_THRESHOLD_PCT: float = -2.0
+
+# Pass 1 Quality Grades
+QUALITY_STRONG: str = "Strong"
+QUALITY_NEUTRAL: str = "Neutral / Watch"
+QUALITY_WEAK: str = "Weak / Review"
+
+# Pass 2 Technical Postures
+POSTURE_BUY_ZONE: str = "PULLBACK_BUY_ZONE"
+POSTURE_UPTREND: str = "UPTREND_HOLD"
+POSTURE_EXTENDED: str = "EXTENDED_TRIM_ZONE"
+POSTURE_WEAK: str = "WEAK_BELOW_50SMA"
+POSTURE_FALLING_KNIFE: str = "FALLING_KNIFE"
+
 # Action card priorities (for sorting)
 PRIORITY_URGENT: str = "URGENT"
 PRIORITY_OPPORTUNITY: str = "OPPORTUNITY"
@@ -120,6 +144,118 @@ class StockTechnicals:
     is_available: bool
     error: Optional[str] = None
     low_10: Optional[float] = None
+    ret_20d_pct: Optional[float] = None
+    ret_60d_pct: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class MarketRegimeSnapshot:
+    """Lightweight macro context (SPY, IWM, ^VIX) for Relative Strength & market awareness."""
+
+    spy_price: Optional[float]
+    spy_sma_50: Optional[float]
+    spy_sma_200: Optional[float]
+    spy_ret_1d_pct: Optional[float]
+    spy_ret_20d_pct: Optional[float]
+    spy_ret_60d_pct: Optional[float]
+    spy_trend_label: str
+    vix_level: Optional[float]
+    vix_5d_change_pct: Optional[float]
+    iwm_vs_spy_1d_pct: Optional[float]
+    iwm_vs_spy_20d_pct: Optional[float]
+    breadth_label: str
+    fetched_at: Optional[datetime]
+    is_available: bool
+
+
+@dataclass(frozen=True)
+class UserConvictionResult:
+    """Expiring per-user conviction score (1–5), failing closed after CONVICTION_MAX_AGE_DAYS."""
+
+    score: Optional[int]
+    raw_score: Optional[int]
+    updated_at: Optional[datetime]
+    expires_at: Optional[datetime]
+    is_expired: bool
+    is_available: bool
+    max_age_days: int = CONVICTION_MAX_AGE_DAYS
+
+    @property
+    def label(self) -> str:
+        if self.is_available and self.score in CONVICTION_LABELS:
+            return CONVICTION_LABELS[self.score]
+        if self.is_expired:
+            return "Expired — Reconfirm"
+        return "Not Set"
+
+
+@dataclass(frozen=True)
+class Pass1QualityResult:
+    """Pass 1: Cost-basis-free Company Quality, RS vs. SPY, and Conviction Divergence."""
+
+    symbol: str
+    quality_grade: str
+    quality_badge: str
+    rs_20d_pct: Optional[float]
+    rs_60d_pct: Optional[float]
+    rs_label: str
+    conviction: UserConvictionResult
+    divergence_warning: Optional[str]
+    reasons: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Pass2TechnicalResult:
+    """Pass 2: Cost-basis-free Price Action Posture & Explicit Structural Price Zones."""
+
+    symbol: str
+    posture: str
+    posture_badge: str
+    buy_zone_low: Optional[float]
+    buy_zone_high: Optional[float]
+    buy_zone_label: str
+    bounce_target_price: Optional[float]
+    bounce_target_label: str
+    structural_floor: Optional[float]
+    structural_floor_label: str
+    trim_zone_start: Optional[float]
+    trim_zone_label: str
+    forward_add_note: str
+
+
+@dataclass(frozen=True)
+class AccountPositionInput:
+    """Single brokerage account holding slice for Pass 3 per-account execution."""
+
+    account_id: int
+    account_number: str
+    tax_treatment: Optional[str]
+    quantity: float
+    avg_cost: Optional[float]
+    basis: Optional[float]
+
+
+@dataclass(frozen=True)
+class AccountExecutionPlan:
+    """Pass 3: Per-account execution plan combining Pass 1 + Pass 2 + account cost basis."""
+
+    account_id: int
+    account_number: str
+    tax_treatment: Optional[str]
+    quantity: float
+    avg_cost: Optional[float]
+    basis: Optional[float]
+    gain_pct: Optional[float]
+    priority: str
+    status_badge: str
+    rule_name: str
+    order_type: str
+    trigger_price: Optional[float]
+    bounce_target_price: Optional[float]
+    trailing_stop_pct: Optional[float]
+    trailing_stop_dollars: Optional[float]
+    recommended_order_summary: str
+    position_plan: str
 
 
 @dataclass(frozen=True)
@@ -348,6 +484,19 @@ def compute_stock_technicals(
     high_52 = _safe_float(high.tail(252).max())
     low_10 = _safe_float(low.tail(10).min())
 
+    # Trailing 20-day and 60-day returns (for Relative Strength vs. SPY)
+    ref_close = live_price if (live_price is not None and live_price > 0) else _safe_float(close.iloc[-1])
+    ret_20d_pct: Optional[float] = None
+    if ref_close is not None and n_bars >= 21:
+        base_20 = _safe_float(close.iloc[-21])
+        if base_20 and base_20 > 0:
+            ret_20d_pct = ((ref_close - base_20) / base_20) * 100.0
+    ret_60d_pct: Optional[float] = None
+    if ref_close is not None and n_bars >= 61:
+        base_60 = _safe_float(close.iloc[-61])
+        if base_60 and base_60 > 0:
+            ret_60d_pct = ((ref_close - base_60) / base_60) * 100.0
+
     # Wilder 14-day RSI
     delta = close.diff()
     gains = delta.clip(lower=0.0)
@@ -452,6 +601,8 @@ def compute_stock_technicals(
         is_available=True,
         error=None,
         low_10=low_10,
+        ret_20d_pct=ret_20d_pct,
+        ret_60d_pct=ret_60d_pct,
     )
 
 
@@ -472,6 +623,517 @@ def _classify_trend_label(
     if price < sma_50 and slope_pct < 0.0:
         return "📉 Downtrend"
     return "➡️ Consolidating"
+
+
+# ---------------------------------------------------------------------------
+# Part 2: Lightweight Market Regime Context, Bounce Targets & 3-Pass Engine
+# ---------------------------------------------------------------------------
+
+def _calc_trailing_return_pct(close_series: pd.Series, lookback_bars: int) -> Optional[float]:
+    if len(close_series) <= lookback_bars:
+        return None
+    latest = _safe_float(close_series.iloc[-1])
+    base = _safe_float(close_series.iloc[-(lookback_bars + 1)])
+    if latest is None or base is None or base <= 0:
+        return None
+    return ((latest - base) / base) * 100.0
+
+
+def compute_market_regime(
+    spy_df: Optional[pd.DataFrame],
+    iwm_df: Optional[pd.DataFrame] = None,
+    vix_df: Optional[pd.DataFrame] = None,
+    fetched_at: Optional[datetime] = None,
+) -> MarketRegimeSnapshot:
+    """
+    Compute lightweight macro context from SPY, IWM, and ^VIX daily bars.
+    Fails closed (is_available=False) if SPY data is missing or unusable.
+    """
+    if spy_df is None or spy_df.empty:
+        return MarketRegimeSnapshot(
+            spy_price=None,
+            spy_sma_50=None,
+            spy_sma_200=None,
+            spy_ret_1d_pct=None,
+            spy_ret_20d_pct=None,
+            spy_ret_60d_pct=None,
+            spy_trend_label="Unavailable",
+            vix_level=None,
+            vix_5d_change_pct=None,
+            iwm_vs_spy_1d_pct=None,
+            iwm_vs_spy_20d_pct=None,
+            breadth_label="Unavailable",
+            fetched_at=fetched_at,
+            is_available=False,
+        )
+
+    try:
+        spy_clean = _normalize_ohlc_df(spy_df)
+    except Exception:
+        return MarketRegimeSnapshot(
+            spy_price=None,
+            spy_sma_50=None,
+            spy_sma_200=None,
+            spy_ret_1d_pct=None,
+            spy_ret_20d_pct=None,
+            spy_ret_60d_pct=None,
+            spy_trend_label="Unavailable",
+            vix_level=None,
+            vix_5d_change_pct=None,
+            iwm_vs_spy_1d_pct=None,
+            iwm_vs_spy_20d_pct=None,
+            breadth_label="Unavailable",
+            fetched_at=fetched_at,
+            is_available=False,
+        )
+
+    if len(spy_clean) < 2:
+        return MarketRegimeSnapshot(
+            spy_price=None,
+            spy_sma_50=None,
+            spy_sma_200=None,
+            spy_ret_1d_pct=None,
+            spy_ret_20d_pct=None,
+            spy_ret_60d_pct=None,
+            spy_trend_label="Unavailable",
+            vix_level=None,
+            vix_5d_change_pct=None,
+            iwm_vs_spy_1d_pct=None,
+            iwm_vs_spy_20d_pct=None,
+            breadth_label="Unavailable",
+            fetched_at=fetched_at,
+            is_available=False,
+        )
+
+    spy_close = spy_clean["Close"]
+    spy_price = _safe_float(spy_close.iloc[-1])
+    spy_sma_50 = _safe_float(spy_close.rolling(50).mean().iloc[-1]) if len(spy_close) >= 50 else None
+    spy_sma_200 = _safe_float(spy_close.rolling(200).mean().iloc[-1]) if len(spy_close) >= 200 else None
+    spy_ret_1d = _calc_trailing_return_pct(spy_close, 1)
+    spy_ret_20d = _calc_trailing_return_pct(spy_close, 20)
+    spy_ret_60d = _calc_trailing_return_pct(spy_close, 60)
+
+    if spy_price is not None and spy_sma_50 is not None and spy_sma_200 is not None:
+        if spy_price > spy_sma_50 and spy_price > spy_sma_200:
+            spy_trend_label = "🟢 Bullish (Above 50 & 200 SMA)"
+        elif spy_price <= spy_sma_50 and spy_price > spy_sma_200:
+            spy_trend_label = "🟡 Pullback (Below 50, Above 200 SMA)"
+        elif spy_price > spy_sma_50 and spy_price <= spy_sma_200:
+            spy_trend_label = "🟡 Recovering (Above 50, Below 200 SMA)"
+        else:
+            spy_trend_label = "🔴 Bearish (Below 50 & 200 SMA)"
+    elif spy_price is not None and spy_sma_50 is not None:
+        spy_trend_label = "🟢 Above 50 SMA" if spy_price > spy_sma_50 else "🔴 Below 50 SMA"
+    else:
+        spy_trend_label = "➡️ Developing"
+
+    vix_level: Optional[float] = None
+    vix_5d_change_pct: Optional[float] = None
+    if vix_df is not None and not vix_df.empty:
+        try:
+            vix_clean = _normalize_ohlc_df(vix_df)
+            if not vix_clean.empty:
+                vix_close = vix_clean["Close"]
+                vix_level = _safe_float(vix_close.iloc[-1])
+                vix_5d_change_pct = _calc_trailing_return_pct(vix_close, 5)
+        except Exception:
+            pass
+
+    iwm_vs_spy_1d: Optional[float] = None
+    iwm_vs_spy_20d: Optional[float] = None
+    breadth_label = "Unavailable"
+    if iwm_df is not None and not iwm_df.empty:
+        try:
+            iwm_clean = _normalize_ohlc_df(iwm_df)
+            if len(iwm_clean) >= 2:
+                iwm_close = iwm_clean["Close"]
+                iwm_ret_1d = _calc_trailing_return_pct(iwm_close, 1)
+                iwm_ret_20d = _calc_trailing_return_pct(iwm_close, 20)
+                if iwm_ret_1d is not None and spy_ret_1d is not None:
+                    iwm_vs_spy_1d = iwm_ret_1d - spy_ret_1d
+                if iwm_ret_20d is not None and spy_ret_20d is not None:
+                    iwm_vs_spy_20d = iwm_ret_20d - spy_ret_20d
+                    if iwm_vs_spy_20d >= RS_OUTPERFORM_THRESHOLD_PCT:
+                        breadth_label = "🟢 Broad (IWM Leading)"
+                    elif iwm_vs_spy_20d <= RS_LAG_THRESHOLD_PCT:
+                        breadth_label = "🟡 Narrow (Mega-Cap Led)"
+                    else:
+                        breadth_label = "⚪ Balanced Breadth"
+        except Exception:
+            pass
+
+    return MarketRegimeSnapshot(
+        spy_price=spy_price,
+        spy_sma_50=spy_sma_50,
+        spy_sma_200=spy_sma_200,
+        spy_ret_1d_pct=spy_ret_1d,
+        spy_ret_20d_pct=spy_ret_20d,
+        spy_ret_60d_pct=spy_ret_60d,
+        spy_trend_label=spy_trend_label,
+        vix_level=vix_level,
+        vix_5d_change_pct=vix_5d_change_pct,
+        iwm_vs_spy_1d_pct=iwm_vs_spy_1d,
+        iwm_vs_spy_20d_pct=iwm_vs_spy_20d,
+        breadth_label=breadth_label,
+        fetched_at=fetched_at,
+        is_available=spy_price is not None,
+    )
+
+
+def compute_bounce_target(
+    live_price: Optional[float],
+    technicals: Optional[StockTechnicals],
+) -> Tuple[Optional[float], str]:
+    """
+    Compute an explicit dollar bounce/trim target strictly above `live_price`.
+    Prefers the nearest meaningful overhead moving average (20-Day EMA or 50-Day SMA
+    at least +1.5% above live price), falling back to +1.5×ATR(14), then +5%.
+    """
+    if live_price is None or live_price <= 0:
+        return (None, "Unavailable")
+
+    min_overhead = live_price * 1.015
+    candidates: List[Tuple[float, str]] = []
+    if technicals is not None and technicals.is_available:
+        if technicals.ema_20 is not None and technicals.ema_20 >= min_overhead:
+            candidates.append((technicals.ema_20, "20-Day EMA"))
+        if technicals.sma_50 is not None and technicals.sma_50 >= min_overhead:
+            candidates.append((technicals.sma_50, "50-Day SMA"))
+
+    if candidates:
+        return min(candidates, key=lambda x: x[0])
+
+    if technicals is not None and technicals.is_available and technicals.atr_14 is not None and technicals.atr_14 > 0:
+        return (live_price + 1.5 * technicals.atr_14, "+1.5×ATR Bounce")
+
+    return (live_price * 1.05, "+5% Technical Bounce")
+
+
+def build_user_conviction(
+    score: Optional[int],
+    updated_at: Optional[datetime],
+    as_of_utc: Optional[datetime] = None,
+    max_age_days: int = CONVICTION_MAX_AGE_DAYS,
+) -> UserConvictionResult:
+    """Resolve a user conviction score (1–5) with strict fail-closed 30-day expiration."""
+    if score is None or score not in CONVICTION_LABELS:
+        return UserConvictionResult(
+            score=None,
+            raw_score=None,
+            updated_at=None,
+            expires_at=None,
+            is_expired=False,
+            is_available=False,
+            max_age_days=max_age_days,
+        )
+
+    if updated_at is None:
+        return UserConvictionResult(
+            score=None,
+            raw_score=int(score),
+            updated_at=None,
+            expires_at=None,
+            is_expired=True,
+            is_available=False,
+            max_age_days=max_age_days,
+        )
+
+    now = ensure_utc(as_of_utc or datetime.now(timezone.utc))
+    upd = ensure_utc(updated_at)
+    exp = upd + timedelta(days=max_age_days)
+    if now > exp:
+        return UserConvictionResult(
+            score=None,
+            raw_score=int(score),
+            updated_at=upd,
+            expires_at=exp,
+            is_expired=True,
+            is_available=False,
+            max_age_days=max_age_days,
+        )
+
+    return UserConvictionResult(
+        score=int(score),
+        raw_score=int(score),
+        updated_at=upd,
+        expires_at=exp,
+        is_expired=False,
+        is_available=True,
+        max_age_days=max_age_days,
+    )
+
+
+def evaluate_pass1_quality(
+    symbol: str,
+    live_price: Optional[float],
+    technicals: Optional[StockTechnicals],
+    quant_rating_result: Optional[QuantRatingResult] = None,
+    market_regime: Optional[MarketRegimeSnapshot] = None,
+    conviction: Optional[UserConvictionResult] = None,
+) -> Pass1QualityResult:
+    """
+    Pass 1 (Zero Cost Basis): Evaluate objective Company Quality, Relative Strength vs. SPY,
+    and optional expiring User Conviction (with Anti-Echo-Chamber Divergence Detection).
+    """
+    sym = (symbol or "").strip().upper()
+    conv = conviction if conviction is not None else build_user_conviction(None, None)
+
+    tech_ok = technicals is not None and technicals.is_available
+    regime_ok = market_regime is not None and market_regime.is_available
+
+    # 1. Relative Strength vs. SPY (20d & 60d)
+    rs_20d: Optional[float] = None
+    rs_60d: Optional[float] = None
+    if tech_ok and technicals is not None and regime_ok and market_regime is not None:
+        if technicals.ret_20d_pct is not None and market_regime.spy_ret_20d_pct is not None:
+            rs_20d = technicals.ret_20d_pct - market_regime.spy_ret_20d_pct
+        if technicals.ret_60d_pct is not None and market_regime.spy_ret_60d_pct is not None:
+            rs_60d = technicals.ret_60d_pct - market_regime.spy_ret_60d_pct
+
+    primary_rs = rs_20d if rs_20d is not None else rs_60d
+    if primary_rs is None:
+        rs_label = "Unavailable"
+    elif primary_rs >= RS_OUTPERFORM_THRESHOLD_PCT:
+        rs_label = "Outperforming"
+    elif primary_rs <= RS_LAG_THRESHOLD_PCT:
+        rs_label = "Lagging"
+    else:
+        rs_label = "In-Line"
+
+    # 2. Objective Quality Signals (Quant + Long-Term Structure + RS vs. SPY)
+    weak_reasons: List[str] = []
+    positive_reasons: List[str] = []
+
+    quant_ok = (
+        quant_rating_result is not None
+        and quant_rating_result.is_available
+        and quant_rating_result.quant_rating is not None
+    )
+    quant_score = float(quant_rating_result.quant_rating) if quant_ok and quant_rating_result else None
+
+    if quant_score is not None:
+        if quant_score < CORE_MIN_QUANT_RATING:
+            weak_reasons.append(f"Quant Rating {quant_score:.2f} (< {CORE_MIN_QUANT_RATING:.1f})")
+        elif quant_score > QUANT_BUY_THRESHOLD:
+            positive_reasons.append(f"Quant Buy ({quant_score:.2f})")
+
+    below_200 = False
+    deep_drawdown = False
+    if live_price is not None and live_price > 0 and tech_ok and technicals is not None:
+        if technicals.sma_200 is not None:
+            if live_price < technicals.sma_200:
+                below_200 = True
+                weak_reasons.append(f"below 200-Day SMA (${technicals.sma_200:,.2f})")
+            else:
+                positive_reasons.append("above 200-Day SMA")
+        if technicals.high_52 is not None and technicals.high_52 > 0:
+            dd_pct = ((technicals.high_52 - live_price) / technicals.high_52) * 100.0
+            if dd_pct >= CORE_REVIEW_DRAWDOWN_PCT:
+                deep_drawdown = True
+                weak_reasons.append(f"-{dd_pct:.1f}% off 52W High (${technicals.high_52:,.2f})")
+
+    if rs_label == "Outperforming" and primary_rs is not None:
+        positive_reasons.append(f"Outperforming SPY ({primary_rs:+.1f}% 20d RS)")
+    elif rs_label == "Lagging" and primary_rs is not None:
+        if primary_rs <= -8.0 or below_200 or deep_drawdown:
+            weak_reasons.append(f"Lagging SPY ({primary_rs:+.1f}% 20d RS)")
+
+    # Classify Objective Quality Grade
+    low_quant = quant_score is not None and quant_score < CORE_MIN_QUANT_RATING
+    if low_quant or (below_200 and (rs_label == "Lagging" or deep_drawdown)) or (deep_drawdown and rs_label == "Lagging"):
+        quality_grade = QUALITY_WEAK
+        quality_badge = "🔴 Weak / Review"
+    elif (not below_200 and not deep_drawdown) and (
+        (quant_score is not None and quant_score > QUANT_BUY_THRESHOLD)
+        or (rs_label == "Outperforming" and (quant_score is None or quant_score >= CORE_MIN_QUANT_RATING))
+    ):
+        quality_grade = QUALITY_STRONG
+        quality_badge = "🟢 Strong"
+    else:
+        quality_grade = QUALITY_NEUTRAL
+        quality_badge = "🟡 Neutral / Watch"
+
+    # 3. Anti-Echo-Chamber Divergence Detector
+    divergence_warning: Optional[str] = None
+    falling_knife = bool(tech_ok and technicals is not None and technicals.is_falling_knife)
+    if conv.is_available and conv.score is not None:
+        if conv.score >= 4 and (quality_grade == QUALITY_WEAK or falling_knife):
+            details = "; ".join(weak_reasons) if weak_reasons else "active technical breakdown"
+            divergence_warning = (
+                f"⚡ Conviction vs. Market Divergence: Your conviction is High ({conv.score}/5), "
+                f"but objective signals are Weak ({details}). Keep risk guardrails active."
+            )
+        elif conv.score <= 2 and quality_grade == QUALITY_STRONG and not falling_knife:
+            divergence_warning = (
+                f"⚡ Conviction vs. Market Divergence: Your conviction is Low ({conv.score}/5) "
+                "even though objective market quality & relative strength remain Strong."
+            )
+
+    all_reasons = tuple(weak_reasons if weak_reasons else positive_reasons)
+    return Pass1QualityResult(
+        symbol=sym,
+        quality_grade=quality_grade,
+        quality_badge=quality_badge,
+        rs_20d_pct=rs_20d,
+        rs_60d_pct=rs_60d,
+        rs_label=rs_label,
+        conviction=conv,
+        divergence_warning=divergence_warning,
+        reasons=all_reasons,
+    )
+
+
+def evaluate_pass2_technicals(
+    symbol: str,
+    live_price: Optional[float],
+    technicals: Optional[StockTechnicals],
+    bucket: str = BUCKET_CORE,
+) -> Pass2TechnicalResult:
+    """
+    Pass 2 (Zero Cost Basis): Classify Price Action Posture & Explicit Structural Price Zones,
+    including a concrete dollar `bounce_target_price` strictly above `live_price`.
+    """
+    sym = (symbol or "").strip().upper()
+    bounce_price, bounce_label = compute_bounce_target(live_price, technicals)
+
+    if live_price is None or live_price <= 0 or technicals is None or not technicals.is_available:
+        return Pass2TechnicalResult(
+            symbol=sym,
+            posture=POSTURE_WEAK,
+            posture_badge="ℹ️ Limited Technicals",
+            buy_zone_low=None,
+            buy_zone_high=None,
+            buy_zone_label="Unavailable",
+            bounce_target_price=bounce_price,
+            bounce_target_label=bounce_label,
+            structural_floor=None,
+            structural_floor_label="Unavailable",
+            trim_zone_start=None,
+            trim_zone_label="Unavailable",
+            forward_add_note="Add guidance paused until verified live price and daily history are available.",
+        )
+
+    if bucket == BUCKET_MOMENTUM:
+        buy_low: Optional[float] = None
+        buy_high: Optional[float] = None
+        buy_label = "Unavailable"
+        if technicals.sma_50 is not None and technicals.ema_20 is not None and technicals.sma_50 < technicals.ema_20:
+            buy_low = technicals.sma_50
+            buy_high = technicals.ema_20
+            buy_label = "50 SMA – 20 EMA"
+        elif technicals.sma_50 is not None:
+            buy_low = technicals.sma_50 * 0.96
+            buy_high = technicals.sma_50
+            buy_label = "Near 50-Day SMA"
+        elif technicals.ema_20 is not None:
+            buy_low = technicals.ema_20 * 0.96
+            buy_high = technicals.ema_20
+            buy_label = "Near 20-Day EMA"
+
+        floor_candidates: List[Tuple[float, str]] = []
+        if technicals.low_10 is not None and technicals.atr_14 is not None and technicals.atr_14 > 0:
+            swing_floor = technicals.low_10 - technicals.atr_14
+            if 0 < swing_floor < live_price:
+                floor_candidates.append((swing_floor, "10-Day Low − 1×ATR"))
+        if technicals.sma_50 is not None and technicals.atr_14 is not None and technicals.atr_14 > 0:
+            ma_floor = technicals.sma_50 - technicals.atr_14
+            if 0 < ma_floor < live_price:
+                floor_candidates.append((ma_floor, "50 SMA − 1×ATR"))
+        if technicals.sma_100 is not None and (live_price * 0.85) <= technicals.sma_100 < live_price:
+            floor_candidates.append((technicals.sma_100, "100-Day SMA Floor"))
+
+        if floor_candidates:
+            structural_floor, structural_floor_label = max(floor_candidates, key=lambda x: x[0])
+        else:
+            fallback_pct = _momentum_atr_floor_pct(live_price, technicals.atr_14, 6.0)
+            structural_floor = live_price * (1.0 - fallback_pct / 100.0)
+            structural_floor_label = f"-{fallback_pct:.1f}% Present-Tense Floor"
+
+        trim_start = (
+            technicals.sma_50 * (1.0 + CORE_TRIM_STRETCH_PCT / 100.0)
+            if technicals.sma_50 is not None
+            else None
+        )
+        trim_label = f"+{CORE_TRIM_STRETCH_PCT:.0f}% above 50 SMA" if trim_start is not None else "Unavailable"
+    else:
+        cz = _compute_core_zones(technicals)
+        buy_low = cz.buy_zone_low
+        buy_high = cz.buy_zone_high
+        buy_label = cz.buy_zone_label
+        structural_floor = cz.review_floor
+        structural_floor_label = cz.review_floor_label
+        trim_start = cz.trim_zone_start
+        trim_label = cz.trim_zone_label
+
+    buy_range_str = (
+        f"${buy_low:,.2f}–${buy_high:,.2f}"
+        if buy_low is not None and buy_high is not None
+        else "N/A"
+    )
+
+    # Classify Pass 2 Posture
+    if technicals.is_falling_knife:
+        posture = POSTURE_FALLING_KNIFE
+        posture_badge = "🔪 Falling Knife"
+        forward_add_note = (
+            "Do not catch a falling knife — wait for RSI > 30 and the 50-Day SMA to stabilize before adding."
+        )
+    elif (
+        trim_start is not None
+        and live_price > trim_start
+        and technicals.rsi_14 is not None
+        and technicals.rsi_14 > CORE_TRIM_RSI_THRESHOLD
+    ):
+        posture = POSTURE_EXTENDED
+        posture_badge = "🟡 Extended / Trim Zone"
+        forward_add_note = (
+            f"Extended — do not chase here. Wait for a pullback into the Buy Zone ({buy_range_str})."
+        )
+    elif (
+        buy_low is not None
+        and buy_high is not None
+        and buy_low <= live_price <= buy_high
+        and (bucket == BUCKET_CORE or technicals.sma_50_slope_pct is None or technicals.sma_50_slope_pct >= 0)
+    ):
+        posture = POSTURE_BUY_ZONE
+        posture_badge = "🟢 Pullback Buy Zone"
+        forward_add_note = (
+            f"Inside Buy Zone ({buy_range_str}). If adding capital, split into 2 tranches: "
+            f"50% near current level and 50% near ${buy_low:,.2f}."
+        )
+    elif technicals.sma_50 is not None and live_price < technicals.sma_50:
+        posture = POSTURE_WEAK
+        posture_badge = "📉 Below 50-Day SMA"
+        forward_add_note = (
+            f"Below 50-Day SMA (${technicals.sma_50:,.2f}) — wait for price to stabilize or reclaim 50 SMA before adding."
+        )
+    else:
+        posture = POSTURE_UPTREND
+        posture_badge = "📈 Uptrend Hold"
+        if buy_high is not None and live_price > buy_high:
+            pct_above = ((live_price - buy_high) / buy_high) * 100.0
+            forward_add_note = (
+                f"Trading +{pct_above:.1f}% above Buy Zone ({buy_range_str}). "
+                f"Wait for a pullback — set a Fidelity Price Alert at ${buy_high:,.2f} for Tranche 1."
+            )
+        else:
+            forward_add_note = "Trend healthy — monitor moving averages for next pullback entry."
+
+    return Pass2TechnicalResult(
+        symbol=sym,
+        posture=posture,
+        posture_badge=posture_badge,
+        buy_zone_low=buy_low,
+        buy_zone_high=buy_high,
+        buy_zone_label=buy_label,
+        bounce_target_price=bounce_price,
+        bounce_target_label=bounce_label,
+        structural_floor=structural_floor,
+        structural_floor_label=structural_floor_label,
+        trim_zone_start=trim_start,
+        trim_zone_label=trim_label,
+        forward_add_note=forward_add_note,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1088,7 +1750,13 @@ def evaluate_momentum_position(
             reason_bits.append(f"below declining 50 SMA (${sma_50:,.2f})")
         reason_str = " & ".join(reason_bits) or "below short-leash support"
 
-        summary = f"Trim 50% on bounce; GTC Stop Floor at ${floor_price:,.2f} (-{floor_dist_pct:.1f}%)"
+        bounce_price, bounce_label = compute_bounce_target(live_price, technicals)
+        bounce_clause = (
+            f"toward ${bounce_price:,.2f} ({bounce_label})"
+            if bounce_price is not None
+            else "into overhead resistance"
+        )
+        summary = f"Trim 50% on bounce {bounce_clause}; GTC Stop Floor at ${floor_price:,.2f} (-{floor_dist_pct:.1f}%)"
         return MomentumEvaluation(
             symbol=sym,
             priority=PRIORITY_URGENT,
@@ -1100,7 +1768,7 @@ def evaluate_momentum_position(
             trailing_stop_dollars=None,
             recommended_order_summary=summary,
             position_plan=(
-                f"Currently {reason_str}. Avoid panic-selling at lows: consider trimming 50% on a bounce, "
+                f"Currently {reason_str}. Avoid panic-selling at lows: consider trimming 50% on a bounce {bounce_clause}, "
                 f"set a firm GTC Stop at ${floor_price:,.2f} ({floor_label}, -{floor_dist_pct:.1f}% from here), "
                 f"and re-evaluate in 5 days.{quant_warn}"
             ),
@@ -1167,6 +1835,202 @@ def evaluate_momentum_position(
             next_tier_price=next_tier_price,
             next_tier_label=next_tier_label,
         ),
+    )
+
+
+def evaluate_pass3_account_execution(
+    symbol: str,
+    bucket: str,
+    live_price: Optional[float],
+    account_pos: AccountPositionInput,
+    technicals: Optional[StockTechnicals],
+    pass1: Pass1QualityResult,
+    pass2: Pass2TechnicalResult,
+    quant_rating_result: Optional[QuantRatingResult] = None,
+    market_regime: Optional[MarketRegimeSnapshot] = None,
+    is_leveraged: bool = False,
+) -> AccountExecutionPlan:
+    """
+    Pass 3: Combine cost-basis-free Pass 1 (Quality & RS) + Pass 2 (Technicals & Zones)
+    with a specific account's Avg Cost, Shares, and Tax Treatment to produce an
+    independent per-account execution plan with explicit dollar guidance.
+    """
+    sym = (symbol or "").strip().upper()
+    gain_pct: Optional[float] = None
+    if live_price is not None and live_price > 0 and account_pos.avg_cost is not None and account_pos.avg_cost > 0:
+        gain_pct = ((live_price - account_pos.avg_cost) / account_pos.avg_cost) * 100.0
+
+    if live_price is None or live_price <= 0:
+        return AccountExecutionPlan(
+            account_id=account_pos.account_id,
+            account_number=account_pos.account_number,
+            tax_treatment=account_pos.tax_treatment,
+            quantity=account_pos.quantity,
+            avg_cost=account_pos.avg_cost,
+            basis=account_pos.basis,
+            gain_pct=None,
+            priority=PRIORITY_URGENT,
+            status_badge="⚠️ Price Unavailable",
+            rule_name="PRICE_UNAVAILABLE",
+            order_type="UNAVAILABLE",
+            trigger_price=None,
+            bounce_target_price=None,
+            trailing_stop_pct=None,
+            trailing_stop_dollars=None,
+            recommended_order_summary="Live price unavailable (fail-closed) — no order calculated.",
+            position_plan="Live price unavailable (fail-closed). Click Refresh Live Prices or verify Symbol Mappings.",
+        )
+
+    market_stressed = bool(
+        market_regime is not None
+        and market_regime.is_available
+        and (
+            (market_regime.spy_ret_20d_pct is not None and market_regime.spy_ret_20d_pct <= -4.0)
+            or (market_regime.vix_level is not None and market_regime.vix_level >= 25.0)
+        )
+    )
+    rs_context = ""
+    if market_stressed and pass1.rs_label == "Outperforming":
+        rs_context = " Outperforming a stressed SPY — relative strength leader."
+    elif pass1.rs_label == "Lagging" and pass1.rs_20d_pct is not None:
+        rs_context = f" Lagging SPY ({pass1.rs_20d_pct:+.1f}% 20d RS)."
+
+    bounce_clause = (
+        f"toward ${pass2.bounce_target_price:,.2f} ({pass2.bounce_target_label})"
+        if pass2.bounce_target_price is not None
+        else "into overhead resistance"
+    )
+    floor_str = f"${pass2.structural_floor:,.2f}" if pass2.structural_floor is not None else "N/A"
+
+    # ---- CORE BUCKET ----
+    if bucket == BUCKET_CORE:
+        core_eval = evaluate_core_position(
+            symbol=sym,
+            live_price=live_price,
+            technicals=technicals,
+            quant_rating_result=quant_rating_result,
+        )
+        if core_eval.rule_name == "CORE_THESIS_REVIEW" or pass1.quality_grade == QUALITY_WEAK:
+            reasons_text = "; ".join(pass1.reasons or core_eval.review_reasons) or "objective quality weakened"
+            summary = f"Thesis Review · Trim bounce {bounce_clause} · Floor {floor_str}"
+            plan = (
+                f"Thesis Review triggered ({reasons_text}). Core holdings carry no blind stop — "
+                f"verify fundamentals; if reducing, target a bounce {bounce_clause} or move to Momentum.{rs_context}"
+            )
+            return AccountExecutionPlan(
+                account_id=account_pos.account_id,
+                account_number=account_pos.account_number,
+                tax_treatment=account_pos.tax_treatment,
+                quantity=account_pos.quantity,
+                avg_cost=account_pos.avg_cost,
+                basis=account_pos.basis,
+                gain_pct=gain_pct,
+                priority=PRIORITY_URGENT,
+                status_badge="🔍 Thesis Review",
+                rule_name="CORE_THESIS_REVIEW",
+                order_type="THESIS REVIEW",
+                trigger_price=pass2.structural_floor,
+                bounce_target_price=pass2.bounce_target_price,
+                trailing_stop_pct=None,
+                trailing_stop_dollars=None,
+                recommended_order_summary=summary,
+                position_plan=plan,
+            )
+
+        summary = (
+            f"Price Alert at {floor_str} ({pass2.structural_floor_label})"
+            if pass2.structural_floor is not None
+            else core_eval.status_badge
+        )
+        if core_eval.rule_name == "CORE_OVEREXTENDED_TRIM":
+            summary = f"Optional 20–25% Trim into strength (above ${pass2.trim_zone_start:,.2f})" if pass2.trim_zone_start else "Optional 20–25% Trim into strength"
+        elif core_eval.rule_name == "CORE_IN_BUY_ZONE" and pass2.buy_zone_low is not None and pass2.buy_zone_high is not None:
+            summary = f"In Buy Zone (${pass2.buy_zone_low:,.2f}–${pass2.buy_zone_high:,.2f}) · Floor Alert {floor_str}"
+
+        return AccountExecutionPlan(
+            account_id=account_pos.account_id,
+            account_number=account_pos.account_number,
+            tax_treatment=account_pos.tax_treatment,
+            quantity=account_pos.quantity,
+            avg_cost=account_pos.avg_cost,
+            basis=account_pos.basis,
+            gain_pct=gain_pct,
+            priority=core_eval.priority,
+            status_badge=core_eval.status_badge,
+            rule_name=core_eval.rule_name,
+            order_type="PRICE ALERT",
+            trigger_price=core_eval.trigger_price,
+            bounce_target_price=pass2.bounce_target_price,
+            trailing_stop_pct=None,
+            trailing_stop_dollars=None,
+            recommended_order_summary=summary,
+            position_plan=f"{core_eval.position_plan}{rs_context}",
+        )
+
+    # ---- MOMENTUM BUCKET ----
+    # Pass 1 + Pass 2 override: Quality Breakdown + Technical Breakdown takes priority
+    # even when an older account lot still sits at an unrealized gain.
+    if (
+        pass1.quality_grade == QUALITY_WEAK
+        and pass2.posture in (POSTURE_WEAK, POSTURE_FALLING_KNIFE)
+        and pass2.structural_floor is not None
+        and pass2.structural_floor < live_price
+    ):
+        floor_price = pass2.structural_floor
+        floor_dist_pct = ((live_price - floor_price) / live_price) * 100.0
+        reasons_text = "; ".join(pass1.reasons) or "weak quality & broken trend"
+        summary = f"Trim 50% on bounce {bounce_clause}; GTC Stop Floor at ${floor_price:,.2f} (-{floor_dist_pct:.1f}%)"
+        gain_note = f" (Account P/L: {gain_pct:+.1f}%)" if gain_pct is not None else ""
+        return AccountExecutionPlan(
+            account_id=account_pos.account_id,
+            account_number=account_pos.account_number,
+            tax_treatment=account_pos.tax_treatment,
+            quantity=account_pos.quantity,
+            avg_cost=account_pos.avg_cost,
+            basis=account_pos.basis,
+            gain_pct=gain_pct,
+            priority=PRIORITY_URGENT,
+            status_badge="🛡️ Downside Action Plan",
+            rule_name="MOMENTUM_QUALITY_BREAKDOWN",
+            order_type="DOWNSIDE PLAN",
+            trigger_price=floor_price,
+            bounce_target_price=pass2.bounce_target_price,
+            trailing_stop_pct=None,
+            trailing_stop_dollars=None,
+            recommended_order_summary=summary,
+            position_plan=(
+                f"Quality & technical breakdown ({reasons_text}){gain_note}. "
+                f"Consider trimming 50% on a bounce {bounce_clause} and placing a firm GTC Stop at "
+                f"${floor_price:,.2f} ({pass2.structural_floor_label}, -{floor_dist_pct:.1f}% from here)."
+            ),
+        )
+
+    mom_eval = evaluate_momentum_position(
+        symbol=sym,
+        live_price=live_price,
+        avg_cost=account_pos.avg_cost,
+        technicals=technicals,
+        quant_rating_result=quant_rating_result,
+        is_leveraged=is_leveraged,
+    )
+    return AccountExecutionPlan(
+        account_id=account_pos.account_id,
+        account_number=account_pos.account_number,
+        tax_treatment=account_pos.tax_treatment,
+        quantity=account_pos.quantity,
+        avg_cost=account_pos.avg_cost,
+        basis=account_pos.basis,
+        gain_pct=gain_pct,
+        priority=mom_eval.priority,
+        status_badge=mom_eval.status_badge,
+        rule_name=mom_eval.rule_name,
+        order_type=mom_eval.order_type,
+        trigger_price=mom_eval.trigger_price,
+        bounce_target_price=pass2.bounce_target_price,
+        trailing_stop_pct=mom_eval.trailing_stop_pct,
+        trailing_stop_dollars=mom_eval.trailing_stop_dollars,
+        recommended_order_summary=mom_eval.recommended_order_summary,
+        position_plan=f"{mom_eval.position_plan}{rs_context}",
     )
 
 
@@ -1287,7 +2151,9 @@ class PortfolioStrategyService:
                     )
                 ).scalar_one_or_none()
                 if existing is not None:
-                    if existing.notes and existing.notes.strip():
+                    has_notes = bool(existing.notes and existing.notes.strip())
+                    has_conviction = existing.conviction_score is not None
+                    if has_notes or has_conviction:
                         existing.category = BUCKET_UNASSIGNED
                     else:
                         self.session.delete(existing)
@@ -1381,7 +2247,11 @@ class PortfolioStrategyService:
             ).scalar_one_or_none()
 
             if existing is not None:
-                if cleaned_notes is None and existing.category == BUCKET_UNASSIGNED:
+                if (
+                    cleaned_notes is None
+                    and existing.category == BUCKET_UNASSIGNED
+                    and existing.conviction_score is None
+                ):
                     self.session.delete(existing)
                 else:
                     existing.notes = cleaned_notes
@@ -1392,6 +2262,96 @@ class PortfolioStrategyService:
                         symbol=sym,
                         category=BUCKET_UNASSIGNED,
                         notes=cleaned_notes,
+                    )
+                )
+            self.session.commit()
+        except Exception:
+            self.session.rollback()
+            raise
+
+    def get_user_conviction(
+        self,
+        user_id: int,
+        symbol: str,
+        as_of_utc: Optional[datetime] = None,
+    ) -> UserConvictionResult:
+        """Return fail-closed 30-day expiring conviction for `(user_id, symbol)`."""
+        sym = (symbol or "").strip().upper()
+        if not sym:
+            return build_user_conviction(None, None, as_of_utc=as_of_utc)
+        row = self.session.execute(
+            select(UserTickerSettings).where(
+                UserTickerSettings.user_id == user_id,
+                UserTickerSettings.symbol == sym,
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return build_user_conviction(None, None, as_of_utc=as_of_utc)
+        return build_user_conviction(row.conviction_score, row.conviction_updated_at, as_of_utc=as_of_utc)
+
+    def get_all_user_convictions(
+        self,
+        user_id: int,
+        as_of_utc: Optional[datetime] = None,
+    ) -> Dict[str, UserConvictionResult]:
+        """Return `{UPPER_SYMBOL: UserConvictionResult}` for all rows with a conviction set."""
+        rows = self.session.execute(
+            select(UserTickerSettings).where(
+                UserTickerSettings.user_id == user_id,
+                UserTickerSettings.conviction_score.is_not(None),
+            )
+        ).scalars().all()
+        return {
+            (r.symbol or "").strip().upper(): build_user_conviction(
+                r.conviction_score,
+                r.conviction_updated_at,
+                as_of_utc=as_of_utc,
+            )
+            for r in rows
+            if r.symbol
+        }
+
+    def set_user_conviction(
+        self,
+        user_id: int,
+        symbol: str,
+        score: Optional[int],
+        now_utc: Optional[datetime] = None,
+    ) -> None:
+        """Upsert or clear optional user conviction (1–5) with UTC timestamp."""
+        sym = (symbol or "").strip().upper()
+        if not sym:
+            raise ValueError("Symbol cannot be empty.")
+        if score is not None and score not in CONVICTION_LABELS:
+            raise ValueError(f"Conviction score must be between 1 and 5 (got {score}).")
+
+        ts = ensure_utc(now_utc or datetime.now(timezone.utc)) if score is not None else None
+        try:
+            existing = self.session.execute(
+                select(UserTickerSettings).where(
+                    UserTickerSettings.user_id == user_id,
+                    UserTickerSettings.symbol == sym,
+                )
+            ).scalar_one_or_none()
+
+            if existing is not None:
+                if (
+                    score is None
+                    and existing.category == BUCKET_UNASSIGNED
+                    and not (existing.notes and existing.notes.strip())
+                ):
+                    self.session.delete(existing)
+                else:
+                    existing.conviction_score = score
+                    existing.conviction_updated_at = ts
+            elif score is not None:
+                self.session.add(
+                    UserTickerSettings(
+                        user_id=user_id,
+                        symbol=sym,
+                        category=BUCKET_UNASSIGNED,
+                        conviction_score=score,
+                        conviction_updated_at=ts,
                     )
                 )
             self.session.commit()
@@ -1422,6 +2382,33 @@ class PortfolioStrategyService:
                 latest_by_sym[sym] = row
         return latest_by_sym
 
+    def get_active_account_acknowledgements(
+        self,
+        user_id: int,
+        bucket: str,
+    ) -> Dict[Tuple[str, Optional[int]], RecommendationActions]:
+        """
+        Return the most recent active RecommendationActions row keyed by
+        `(UPPER_SYMBOL, account_id)` for independent per-account order tracking.
+        """
+        stmt = (
+            select(RecommendationActions)
+            .where(
+                RecommendationActions.user_id == user_id,
+                RecommendationActions.bucket == bucket,
+                RecommendationActions.is_active.is_(True),
+            )
+            .order_by(RecommendationActions.id.desc())
+        )
+        rows = self.session.execute(stmt).scalars().all()
+        latest_by_key: Dict[Tuple[str, Optional[int]], RecommendationActions] = {}
+        for row in rows:
+            sym = (row.symbol or "").strip().upper()
+            key = (sym, row.account_id)
+            if sym and key not in latest_by_key:
+                latest_by_key[key] = row
+        return latest_by_key
+
     def mark_action_acknowledged(
         self,
         user_id: int,
@@ -1433,19 +2420,29 @@ class PortfolioStrategyService:
         details: Optional[str] = None,
         snooze_days: Optional[int] = DEFAULT_REVIEW_SNOOZE_DAYS,
         now_utc: Optional[datetime] = None,
+        account_id: Optional[int] = None,
     ) -> RecommendationActions:
-        """Persist a Review / Order Placed acknowledgement and supersede any prior active row."""
+        """
+        Persist a Review / Order Placed acknowledgement and supersede any prior active row
+        for the same `(user_id, symbol, bucket, account_id)`.
+        """
         sym = (symbol or "").strip().upper()
         ts = ensure_utc(now_utc or datetime.now(timezone.utc))
         expires_at = ts + timedelta(days=snooze_days) if snooze_days is not None else None
 
         try:
+            acct_filter = (
+                RecommendationActions.account_id == account_id
+                if account_id is not None
+                else RecommendationActions.account_id.is_(None)
+            )
             self.session.execute(
                 update(RecommendationActions)
                 .where(
                     RecommendationActions.user_id == user_id,
                     RecommendationActions.symbol == sym,
                     RecommendationActions.bucket == bucket,
+                    acct_filter,
                     RecommendationActions.is_active.is_(True),
                 )
                 .values(is_active=False)
@@ -1453,6 +2450,7 @@ class PortfolioStrategyService:
             rec = RecommendationActions(
                 user_id=user_id,
                 symbol=sym,
+                account_id=account_id,
                 bucket=bucket,
                 action_type=action_type,
                 rule_name=rule_name,
@@ -1470,18 +2468,31 @@ class PortfolioStrategyService:
             self.session.rollback()
             raise
 
-    def clear_acknowledged_action(self, user_id: int, symbol: str, bucket: str) -> None:
-        """Unmark/clear active review/order acknowledgements for `(user_id, symbol, bucket)`."""
+    def clear_acknowledged_action(
+        self,
+        user_id: int,
+        symbol: str,
+        bucket: str,
+        account_id: Optional[int] = None,
+    ) -> None:
+        """
+        Unmark/clear active review/order acknowledgements for `(user_id, symbol, bucket)`.
+        When `account_id` is provided, clears only that account's acknowledgement;
+        when `account_id` is None, clears all active acknowledgements for that symbol.
+        """
         sym = (symbol or "").strip().upper()
         try:
+            conditions = [
+                RecommendationActions.user_id == user_id,
+                RecommendationActions.symbol == sym,
+                RecommendationActions.bucket == bucket,
+                RecommendationActions.is_active.is_(True),
+            ]
+            if account_id is not None:
+                conditions.append(RecommendationActions.account_id == account_id)
             self.session.execute(
                 update(RecommendationActions)
-                .where(
-                    RecommendationActions.user_id == user_id,
-                    RecommendationActions.symbol == sym,
-                    RecommendationActions.bucket == bucket,
-                    RecommendationActions.is_active.is_(True),
-                )
+                .where(*conditions)
                 .values(is_active=False)
             )
             self.session.commit()

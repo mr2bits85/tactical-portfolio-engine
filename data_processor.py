@@ -15,9 +15,28 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from csv_parser import ASSET_EQUITY, EASTERN_TZ, ParsedPortfolioUpload
-from models import BrokerageAccounts, PortfolioSnapshots
+from models import (
+    BrokerageAccounts,
+    PortfolioSnapshots,
+    RecommendationActions,
+    UserTickerSettings,
+)
 
 logger = logging.getLogger(__name__)
+
+TAX_ROTH = "ROTH"
+TAX_DEFERRED = "TAX_DEFERRED"
+TAX_TAXABLE = "TAXABLE"
+
+
+def infer_tax_treatment(account_number: str) -> str:
+    """Infer default tax treatment from a brokerage account label (e.g., Fidelity CSV names)."""
+    upper = (account_number or "").strip().upper()
+    if "ROTH" in upper:
+        return TAX_ROTH
+    if any(tok in upper for tok in ("IRA", "401", "403B", "HSA", "SEP", "SIMPLE")):
+        return TAX_DEFERRED
+    return TAX_TAXABLE
 
 
 def find_missing_user_accounts(
@@ -110,9 +129,12 @@ def execute_state_override(
                     user_id=user_id,
                     broker_name=broker_name,
                     account_number=clean_acct,
+                    tax_treatment=infer_tax_treatment(clean_acct),
                 )
                 session.add(account)
                 session.flush()
+            elif not account.tax_treatment:
+                account.tax_treatment = infer_tax_treatment(clean_acct)
 
             session.execute(
                 delete(PortfolioSnapshots).where(PortfolioSnapshots.account_id == account.id)
@@ -171,4 +193,85 @@ def execute_state_override(
     except Exception as exc:
         session.rollback()
         logger.error(f"Error during state override for user_id={user_id}: {exc}", exc_info=True)
+        raise
+
+
+def clear_user_portfolio_data(
+    session: Session,
+    user_id: int,
+    clear_buckets: bool = False,
+    clear_convictions: bool = False,
+) -> Dict[str, int]:
+    """
+    Atomically wipe all brokerage accounts, portfolio snapshots, and active/logged
+    recommendation actions for `user_id` ONLY.
+
+    Optionally clears bucket assignments (`category` -> 'Unassigned') and/or
+    personal convictions (`conviction_score`/`conviction_updated_at` -> None)
+    in `user_ticker_settings` for `user_id`, removing empty rows while preserving
+    personal notes if present.
+    """
+    try:
+        acct_ids = list(
+            session.execute(
+                select(BrokerageAccounts.id).where(BrokerageAccounts.user_id == user_id)
+            ).scalars().all()
+        )
+
+        positions_deleted = 0
+        if acct_ids:
+            pos_res = session.execute(
+                delete(PortfolioSnapshots).where(PortfolioSnapshots.account_id.in_(acct_ids))
+            )
+            positions_deleted = int(pos_res.rowcount or 0)
+
+        actions_res = session.execute(
+            delete(RecommendationActions).where(RecommendationActions.user_id == user_id)
+        )
+        actions_deleted = int(actions_res.rowcount or 0)
+
+        acct_res = session.execute(
+            delete(BrokerageAccounts).where(BrokerageAccounts.user_id == user_id)
+        )
+        accounts_deleted = int(acct_res.rowcount or 0)
+
+        buckets_cleared = 0
+        convictions_cleared = 0
+        if clear_buckets or clear_convictions:
+            settings_rows = session.execute(
+                select(UserTickerSettings).where(UserTickerSettings.user_id == user_id)
+            ).scalars().all()
+            for row in settings_rows:
+                if clear_buckets and row.category and row.category != "Unassigned":
+                    row.category = "Unassigned"
+                    buckets_cleared += 1
+                if clear_convictions and (
+                    row.conviction_score is not None or row.conviction_updated_at is not None
+                ):
+                    row.conviction_score = None
+                    row.conviction_updated_at = None
+                    convictions_cleared += 1
+
+                # Prune completely empty settings rows (preserve rows that still hold notes or custom stop)
+                if (
+                    row.category == "Unassigned"
+                    and row.conviction_score is None
+                    and not (row.notes and row.notes.strip())
+                    and row.custom_stop_loss is None
+                ):
+                    session.delete(row)
+
+        session.commit()
+        summary = {
+            "accounts_deleted": accounts_deleted,
+            "positions_deleted": positions_deleted,
+            "actions_deleted": actions_deleted,
+            "buckets_cleared": buckets_cleared,
+            "convictions_cleared": convictions_cleared,
+        }
+        logger.info(f"Cleared local test portfolio for user_id={user_id}: {summary}")
+        return summary
+    except Exception as exc:
+        session.rollback()
+        logger.error(f"Error clearing portfolio for user_id={user_id}: {exc}", exc_info=True)
         raise

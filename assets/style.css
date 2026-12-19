@@ -740,7 +740,144 @@ h1, h2, h3 {
     color: #92400e;
 }
 
+/* Part 2: Market Regime Strip, 3-Pass Badges, Divergence & Multi-Account Execution */
+.regime-strip {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.65rem;
+    margin-bottom: 0.9rem;
+}
+
+.regime-item {
+    background-color: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 0.55rem;
+    padding: 0.65rem 0.9rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.18rem;
+}
+
+.regime-label {
+    font-size: 0.72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: #64748b;
+}
+
+.regime-value {
+    font-size: 0.98rem;
+    font-weight: 700;
+    color: #0f172a;
+    font-variant-numeric: tabular-nums;
+}
+
+.regime-sub {
+    font-size: 0.77rem;
+    color: #475569;
+    font-variant-numeric: tabular-nums;
+}
+
+.action-badge.pass-strong {
+    background-color: #dcfce7;
+    color: #166534;
+    border: 1px solid #bbf7d0;
+}
+
+.action-badge.pass-neutral {
+    background-color: #fef9c3;
+    color: #854d0e;
+    border: 1px solid #fde047;
+}
+
+.action-badge.pass-weak {
+    background-color: #fee2e2;
+    color: #991b1b;
+    border: 1px solid #fecaca;
+}
+
+.action-badge.rs-out {
+    background-color: #ccfbf1;
+    color: #115e59;
+    border: 1px solid #99f6e4;
+}
+
+.action-badge.rs-in {
+    background-color: #f1f5f9;
+    color: #475569;
+    border: 1px solid #e2e8f0;
+}
+
+.action-badge.rs-lag {
+    background-color: #ffe4e6;
+    color: #9f1239;
+    border: 1px solid #fecdd3;
+}
+
+.action-badge.posture {
+    background-color: #eef2ff;
+    color: #3730a3;
+    border: 1px solid #c7d2fe;
+}
+
+.divergence-banner {
+    background-color: #fff7ed;
+    border: 1px solid #fdba74;
+    border-left: 4px solid #ea580c;
+    border-radius: 0.45rem;
+    padding: 0.48rem 0.75rem;
+    font-size: 0.82rem;
+    color: #9a3412;
+}
+
+.acct-exec-row {
+    background-color: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 0.45rem;
+    padding: 0.55rem 0.8rem;
+    margin-bottom: 0.35rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.22rem;
+}
+
+.acct-exec-row.acct-urgent {
+    border-left: 3px solid #dc2626;
+    background-color: #fef2f2;
+}
+
+.acct-exec-row.acct-done {
+    border-left: 3px solid #16a34a;
+    background-color: #f0fdf4;
+}
+
+.acct-exec-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem 0.85rem;
+    font-size: 0.83rem;
+    color: #1e293b;
+}
+
+.acct-tax-pill {
+    font-size: 0.7rem;
+    font-weight: 600;
+    padding: 0.1rem 0.42rem;
+    border-radius: 9999px;
+    background-color: #e2e8f0;
+    color: #334155;
+    white-space: nowrap;
+}
+
+.acct-exec-order {
+    font-size: 0.83rem;
+    color: #0f172a;
+}
+
 @media (max-width: 900px) {
+    .regime-strip,
     .zone-strip,
     .action-plan-grid {
         grid-template-columns: 1fr;
