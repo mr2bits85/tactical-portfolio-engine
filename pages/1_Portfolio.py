@@ -77,6 +77,13 @@ from quant_ratings_service import (
     QuantRatingResult,
     QuantRatingsService,
 )
+from security_guardrails import (
+    FLAG_BDC,
+    FLAG_REIT,
+    SecurityGuardrailResult,
+    SecurityGuardrailService,
+    classify_security,
+)
 from ui_components import (
     format_et_timestamp,
     format_fetched_cell,
@@ -397,6 +404,28 @@ def _compute_pl_display(
     return "Unavailable"
 
 
+def _build_guardrail_badges_html(
+    guardrail: Optional[SecurityGuardrailResult],
+    acct_plans: Optional[List[AccountExecutionPlan]] = None,
+) -> str:
+    """Render compact Tier 1 / 2 / 3 guardrail pills (+ Taxable-account note for REIT/BDC)."""
+    if guardrail is None or not guardrail.is_flagged:
+        return ""
+    cls_map = {1: "guardrail-t1", 2: "guardrail-t2", 3: "guardrail-t3"}
+    g_cls = cls_map.get(guardrail.risk_tier or 3, "guardrail-t3")
+    has_taxable = any(
+        (ap.tax_treatment or "").upper() == "TAXABLE"
+        for ap in (acct_plans or [])
+    )
+    parts: List[str] = []
+    for d in guardrail.flag_details()[:2]:
+        badge_txt = str(d["badge"])
+        if d["code"] in (FLAG_REIT, FLAG_BDC) and has_taxable:
+            badge_txt = f"{badge_txt} · In Taxable!"
+        parts.append(f'<span class="action-badge {g_cls}">{html.escape(badge_txt)}</span>')
+    return "".join(parts)
+
+
 def _render_core_action_card(
     pos: Dict[str, Any],
     quote: Optional[PriceQuote],
@@ -407,6 +436,7 @@ def _render_core_action_card(
     pass1: Pass1QualityResult,
     pass2: Pass2TechnicalResult,
     acct_plans: List[AccountExecutionPlan],
+    guardrail: Optional[SecurityGuardrailResult] = None,
 ) -> None:
     """Render a flat-HTML, non-truncating 3-Pass Core Stock Action Card styled via assets/style.css."""
     sym = pos["symbol"]
@@ -450,7 +480,7 @@ def _render_core_action_card(
     pl_str = _compute_pl_display(qty, total_basis, quote)
 
     quant_cls, quant_badge_text = classify_quant_rating(quant_res)
-    pass_badges_html = _build_pass_badges_html(pass1, pass2)
+    pass_badges_html = _build_pass_badges_html(pass1, pass2) + _build_guardrail_badges_html(guardrail, acct_plans)
 
     changed_badge_html = ""
     change_banner_html = ""
@@ -660,6 +690,7 @@ def _render_momentum_action_card(
     acct_plans: List[AccountExecutionPlan],
     acct_acks: Dict[int, AckEvaluation],
     card_priority: str,
+    guardrail: Optional[SecurityGuardrailResult] = None,
 ) -> None:
     """Render a flat-HTML, non-truncating 3-Pass Momentum Action Card styled via assets/style.css."""
     sym = pos["symbol"]
@@ -701,7 +732,7 @@ def _render_momentum_action_card(
     pl_str = _compute_pl_display(qty, total_basis, quote)
 
     quant_cls, quant_badge_text = classify_quant_rating(quant_res)
-    pass_badges_html = _build_pass_badges_html(pass1, pass2)
+    pass_badges_html = _build_pass_badges_html(pass1, pass2) + _build_guardrail_badges_html(guardrail, acct_plans)
 
     needs_update_reasons = [
         f"{ap.account_number}: {acct_acks[ap.account_id].reason}"
@@ -965,6 +996,7 @@ try:
     user_categories = strategy_service.get_user_categories(current_user_id)
     user_convictions = strategy_service.get_all_user_convictions(current_user_id)
     user_thesis_decisions = strategy_service.get_all_user_thesis_decisions(current_user_id)
+    guardrail_overrides = SecurityGuardrailService(session).get_override_map()
 
     market_regime = _get_cached_market_regime(market_service, force_refresh=force_refresh_all)
     _render_market_regime_strip(market_regime)
@@ -1563,16 +1595,26 @@ try:
                         ev: CoreEvaluation = item["eval"]
                         ack: AckEvaluation = item["ack"]
 
+                        q_r = item["quant"]
+                        g_res = classify_security(
+                            symbol=sym,
+                            name=(q_r.name if q_r and q_r.name else item["pos"].get("description")),
+                            asset_class=(q_r.asset_class if q_r else None),
+                            sector_industry=(q_r.sector_industry if q_r else None),
+                            market_cap=(q_r.market_cap if q_r else None),
+                            override=guardrail_overrides.get(sym),
+                        )
                         _render_core_action_card(
                             pos=item["pos"],
                             quote=item["quote"],
-                            quant_res=item["quant"],
+                            quant_res=q_r,
                             tech=item["tech"],
                             evaluation=ev,
                             ack_eval=ack,
                             pass1=item["pass1"],
                             pass2=item["pass2"],
                             acct_plans=item["acct_plans"],
+                            guardrail=g_res,
                         )
 
                         # Explicit Core Thesis Decision controls when Thesis Review is triggered or active
@@ -1923,10 +1965,19 @@ try:
                         acct_plans: List[AccountExecutionPlan] = item["acct_plans"]
                         acct_acks: Dict[int, AckEvaluation] = item["acct_acks"]
 
+                        q_r = item["quant"]
+                        g_res = classify_security(
+                            symbol=sym,
+                            name=(q_r.name if q_r and q_r.name else item["pos"].get("description")),
+                            asset_class=(q_r.asset_class if q_r else None),
+                            sector_industry=(q_r.sector_industry if q_r else None),
+                            market_cap=(q_r.market_cap if q_r else None),
+                            override=guardrail_overrides.get(sym),
+                        )
                         _render_momentum_action_card(
                             pos=item["pos"],
                             quote=item["quote"],
-                            quant_res=item["quant"],
+                            quant_res=q_r,
                             tech=item["tech"],
                             evaluation=ev,
                             pass1=item["pass1"],
@@ -1934,6 +1985,7 @@ try:
                             acct_plans=acct_plans,
                             acct_acks=acct_acks,
                             card_priority=item["priority"],
+                            guardrail=g_res,
                         )
 
                         # Per-Account Execution Rows when held in 2+ accounts

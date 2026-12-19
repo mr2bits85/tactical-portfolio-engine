@@ -419,15 +419,18 @@ try:
             for p in parsed_quant_list:
                 total_ready += p.row_count
                 opt_cols = sorted(c for c in p.present_columns if c != "asset_class")
+                g_counts = p.guardrail_tier_counts
                 summary_table.append(
                     {
                         "Filename": p.filename,
                         "Sheet": p.sheet_name,
                         "Detected Type": p.asset_class_label,
-                        "Valid Rows to Upsert": p.row_count,
+                        "Valid Rows": p.row_count,
                         "Skipped (No Quant)": p.skipped_no_quant,
-                        "Skipped (Invalid/Footer)": p.skipped_invalid,
-                        "Optional Fields": ", ".join(opt_cols) if opt_cols else "None",
+                        "Tier 1 Traps": g_counts.get(1, 0),
+                        "Tier 2 Caution": g_counts.get(2, 0),
+                        "Tier 3 Badged": g_counts.get(3, 0),
+                        "Captured Fields": ", ".join(opt_cols) if opt_cols else "Core Only",
                     }
                 )
 
@@ -443,11 +446,15 @@ try:
                             {
                                 "Symbol": r.symbol,
                                 "Type": r.asset_class or "—",
-                                "Name": r.name or "—",
-                                "Quant Rating": f"{r.quant_rating:.2f}",
-                                "SA Analysts": f"{r.sa_analyst_rating:.2f}" if r.sa_analyst_rating is not None else "—",
-                                "Wall Street": f"{r.wall_street_rating:.2f}" if r.wall_street_rating is not None else "—",
-                                "Quant Ranking": r.quant_ranking if r.quant_ranking is not None else "—",
+                                "Name": (r.name or "—")[:40],
+                                "Quant": f"{r.quant_rating:.2f}",
+                                "Industry / Sub-Class": (r.sector_industry or "—")[:32],
+                                "SA Target": f"${r.sa_target_price:,.2f}" if r.sa_target_price else "—",
+                                "Guardrail": (
+                                    f"T{r.risk_tier}: {', '.join(r.risk_flags)}"
+                                    if r.risk_tier and r.risk_flags
+                                    else "Clean"
+                                ),
                             }
                             for r in p.rows[:5]
                         ]

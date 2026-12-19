@@ -38,6 +38,12 @@ from sqlalchemy.orm import Session
 
 from market_data_service import ensure_utc, format_et_timestamp
 from models import TickerMappings, TickerQuantRatings
+from security_guardrails import (
+    SecurityGuardrailResult,
+    SecurityGuardrailService,
+    build_guardrail_result_from_codes,
+    classify_security,
+)
 
 # Central configurable freshness cutoff (days). Tunable in one place.
 QUANT_RATING_MAX_AGE_DAYS: int = 7
@@ -69,6 +75,73 @@ _QUANT_RANKING_ALIASES: FrozenSet[str] = frozenset({"quant ranking", "quant rank
 _COMPANY_NAME_ALIASES: FrozenSet[str] = frozenset({"company name"})
 _FUND_NAME_ALIASES: FrozenSet[str] = frozenset({"fund name"})
 _GENERIC_NAME_ALIASES: FrozenSet[str] = frozenset({"name"})
+
+# Bundle B: Extended optional Seeking Alpha columns (Stocks, ETFs & Optional Ownership)
+_TRANSIENT_PRICE_ALIASES: FrozenSet[str] = frozenset({"price", "last price"})
+_TARGET_RETURN_ALIASES: FrozenSet[str] = frozenset({"target price return %", "target price return"})
+_MARKET_CAP_ALIASES: FrozenSet[str] = frozenset({"market cap", "aum"})
+_SECTOR_INDUSTRY_ALIASES: FrozenSet[str] = frozenset({
+    "sector & industry",
+    "asset class & sub-class",
+    "asset class & sub class",
+    "industry",
+    "sector",
+})
+_SA_ANALYST_COUNT_ALIASES: FrozenSet[str] = frozenset({"# sa analysts covering", "sa analysts covering"})
+_DAYS_AT_QUANT_ALIASES: FrozenSet[str] = frozenset({"days at quant rating"})
+_SHORT_INTEREST_ALIASES: FrozenSet[str] = frozenset({"short interest"})
+_WEEK_VOL_SHARES_ALIASES: FrozenSet[str] = frozenset({"week vol / shares"})
+
+# Stock Factor Grades (A+..F)
+_STOCK_GRADE_COLUMNS: Dict[str, FrozenSet[str]] = {
+    "valuation": frozenset({"valuation"}),
+    "growth": frozenset({"growth"}),
+    "profitability": frozenset({"profitability"}),
+    "momentum": frozenset({"momentum"}),
+    "eps_revisions": frozenset({"eps rev.", "eps rev", "eps revisions"}),
+}
+
+# ETF Factor Grades (A+..F)
+_ETF_GRADE_COLUMNS: Dict[str, FrozenSet[str]] = {
+    "etf_momentum": frozenset({"etf momentum"}),
+    "etf_expenses": frozenset({"etf expenses"}),
+    "etf_dividends": frozenset({"etf dividends"}),
+    "etf_risk": frozenset({"etf risk"}),
+    "etf_liquidity": frozenset({"etf liquidity"}),
+}
+
+# Dividend Columns (SA Yield % intentionally ignored — live yield is computed dynamically from Div Rate / live_price)
+_DIVIDEND_GRADE_COLUMNS: Dict[str, FrozenSet[str]] = {
+    "div_safety": frozenset({"div safety"}),
+    "div_growth": frozenset({"div growth"}),
+    "div_consistency": frozenset({"div consistency"}),
+}
+_DIV_RATE_FWD_ALIASES: FrozenSet[str] = frozenset({"div rate fwd", "dividend rate fwd"})
+_DIV_RATE_TTM_ALIASES: FrozenSet[str] = frozenset({"div rate ttm", "dividend rate ttm"})
+_PAYOUT_RATIO_ALIASES: FrozenSet[str] = frozenset({"payout ratio"})
+_DIV_FREQUENCY_ALIASES: FrozenSet[str] = frozenset({"frequency", "div frequency"})
+_EX_DIV_DATE_ALIASES: FrozenSet[str] = frozenset({"ex-div date", "ex div date"})
+_DIV_GROWTH_5Y_ALIASES: FrozenSet[str] = frozenset({"div growth 5y"})
+_CONSECUTIVE_YEARS_ALIASES: FrozenSet[str] = frozenset({"consecutive years"})
+
+# Optional Ownership Flow Columns (captured automatically if user adds them to SA Screener)
+_OWNERSHIP_PCT_COLUMNS: Dict[str, FrozenSet[str]] = {
+    "insider_pct": frozenset({"insider %"}),
+    "institutional_pct": frozenset({"institutional %"}),
+    "inst_total_last_qtr_pct": frozenset({"institutions total last quarter %"}),
+    "inst_bought_last_qtr_pct": frozenset({"institutions bought last quarter %"}),
+    "inst_sold_last_qtr_pct": frozenset({"institutions sold last quarter %"}),
+    "insiders_bought_last_qtr_pct": frozenset({"insiders bought last quarter %"}),
+    "insiders_total_last_qtr_pct": frozenset({"insiders total last quarter %"}),
+}
+
+# Target Price Return ratio bounds (Excel decimal fraction: -1.0 = -100% bug, +5.0 = +500% outlier)
+SA_TARGET_MIN_RATIO: float = -0.99
+SA_TARGET_MAX_RATIO: float = 5.0
+
+_VALID_LETTER_GRADES: FrozenSet[str] = frozenset({
+    "A+", "A", "A-", "B+", "B", "B-", "C+", "C", "C-", "D+", "D", "D-", "F",
+})
 
 # Preferred worksheet names when scanning multi-sheet Seeking Alpha workbooks
 _PREFERRED_SHEET_NAMES: Tuple[str, ...] = ("screener", "summary", "ratings")
@@ -110,6 +183,12 @@ class ParsedQuantRow:
     quant_ranking: Optional[int] = None
     name: Optional[str] = None
     asset_class: Optional[str] = None
+    market_cap: Optional[float] = None
+    sector_industry: Optional[str] = None
+    sa_target_price: Optional[float] = None
+    risk_tier: Optional[int] = None
+    risk_flags: Tuple[str, ...] = ()
+    metrics: Optional[Dict[str, object]] = None
 
 
 @dataclass
@@ -137,6 +216,14 @@ class ParsedQuantUpload:
             return "ETFs"
         return "Mixed / Watchlist"
 
+    @property
+    def guardrail_tier_counts(self) -> Dict[int, int]:
+        counts = {1: 0, 2: 0, 3: 0}
+        for r in self.rows:
+            if r.risk_tier in counts:
+                counts[r.risk_tier] += 1
+        return counts
+
 
 @dataclass(frozen=True)
 class QuantRatingResult:
@@ -145,8 +232,9 @@ class QuantRatingResult:
 
     When `is_available` is False (missing or stale > max_age_days), all numeric
     rating fields (`quant_rating`, `sa_analyst_rating`, `wall_street_rating`,
-    `quant_ranking`) are strictly None so downstream UI and calculations cannot
-    accidentally display or aggregate expired ratings.
+    `quant_ranking`, `sa_target_price`, `metrics`) are strictly None so downstream
+    UI and calculations cannot accidentally display or aggregate expired ratings.
+    Structural guardrails (`risk_tier`, `risk_flags`) remain available even if ratings age out!
     """
 
     raw_symbol: str
@@ -162,6 +250,12 @@ class QuantRatingResult:
     is_available: bool
     max_age_days: int = QUANT_RATING_MAX_AGE_DAYS
     error: Optional[str] = None
+    market_cap: Optional[float] = None
+    sector_industry: Optional[str] = None
+    sa_target_price: Optional[float] = None
+    risk_tier: Optional[int] = None
+    risk_flags: Tuple[str, ...] = ()
+    metrics: Optional[Dict[str, object]] = None
 
     @property
     def uploaded_at_et_str(self) -> str:
@@ -274,6 +368,96 @@ def _parse_name(value: object) -> Optional[str]:
     return cleaned[:255]
 
 
+def _parse_optional_float(value: object) -> Optional[float]:
+    """Parse a raw float, optional $ / commas, or shorthand suffix (K/M/B/T)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) else None
+    raw = str(value).strip()
+    if not raw or raw.lower() in _MISSING_VALUE_TOKENS:
+        return None
+    clean = raw.replace("$", "").replace(",", "").replace("%", "").strip()
+    mult = 1.0
+    if clean and clean[-1].upper() in ("K", "M", "B", "T"):
+        suffix = clean[-1].upper()
+        mult = {"K": 1e3, "M": 1e6, "B": 1e9, "T": 1e12}[suffix]
+        clean = clean[:-1].strip()
+    try:
+        num = float(clean) * mult
+        return num if math.isfinite(num) else None
+    except ValueError:
+        return None
+
+
+def _parse_excel_pct(value: object) -> Optional[float]:
+    """
+    Parse a Seeking Alpha Excel percentage cell to percentage points (e.g., 0.2278 -> 22.78).
+    Handles both Excel raw decimal ratios ('0.0619') and explicit '%' strings ('6.19%').
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    raw_str = str(value).strip()
+    if not raw_str or raw_str.lower() in _MISSING_VALUE_TOKENS:
+        return None
+    has_pct_sign = "%" in raw_str
+    num = _parse_optional_float(raw_str)
+    if num is None:
+        return None
+    if has_pct_sign:
+        return round(num, 2)
+    return round(num * 100.0, 2)
+
+
+def _parse_excel_ratio(value: object) -> Optional[float]:
+    """Parse a Seeking Alpha Excel percentage cell as a decimal ratio (e.g., 0.6372 for +63.72%)."""
+    if value is None or isinstance(value, bool):
+        return None
+    raw_str = str(value).strip()
+    if not raw_str or raw_str.lower() in _MISSING_VALUE_TOKENS:
+        return None
+    has_pct_sign = "%" in raw_str
+    num = _parse_optional_float(raw_str)
+    if num is None:
+        return None
+    return (num / 100.0) if has_pct_sign else num
+
+
+def _parse_letter_grade(value: object) -> Optional[str]:
+    if value is None or isinstance(value, bool):
+        return None
+    cleaned = str(value).strip().upper()
+    return cleaned if cleaned in _VALID_LETTER_GRADES else None
+
+
+def _parse_optional_int(value: object) -> Optional[int]:
+    num = _parse_optional_float(value)
+    if num is None:
+        return None
+    try:
+        return int(round(num))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _parse_excel_date(value: object) -> Optional[str]:
+    """Parse an Excel serial day integer (e.g., 46358 -> '2026-12-02') or clean date string."""
+    if value is None or isinstance(value, bool):
+        return None
+    raw = str(value).strip()
+    if not raw or raw.lower() in _MISSING_VALUE_TOKENS:
+        return None
+    num = _parse_optional_float(raw)
+    if num is not None and 20000 <= num <= 80000:
+        try:
+            d = datetime.date(1899, 12, 30) + datetime.timedelta(days=int(num))
+            return d.isoformat()
+        except Exception:
+            return None
+    return raw[:30]
+
+
 def _match_header_row(row_values: Sequence[object]) -> Optional[Tuple[Dict[str, int], Optional[str]]]:
     """
     Attempt to map a row's headers to canonical field indices.
@@ -305,6 +489,57 @@ def _match_header_row(row_values: Sequence[object]) -> Optional[Tuple[Dict[str, 
             detected_asset_class = ASSET_CLASS_ETF
         elif norm in _GENERIC_NAME_ALIASES and "name" not in col_map:
             col_map["name"] = idx
+        elif norm in _TRANSIENT_PRICE_ALIASES and "_transient_price" not in col_map:
+            col_map["_transient_price"] = idx
+        elif norm in _TARGET_RETURN_ALIASES and "_target_return_pct" not in col_map:
+            col_map["_target_return_pct"] = idx
+        elif norm in _MARKET_CAP_ALIASES and "market_cap" not in col_map:
+            col_map["market_cap"] = idx
+            if norm == "aum" and detected_asset_class is None:
+                detected_asset_class = ASSET_CLASS_ETF
+        elif norm in _SECTOR_INDUSTRY_ALIASES and "sector_industry" not in col_map:
+            col_map["sector_industry"] = idx
+        elif norm in _SA_ANALYST_COUNT_ALIASES and "sa_analyst_count" not in col_map:
+            col_map["sa_analyst_count"] = idx
+        elif norm in _DAYS_AT_QUANT_ALIASES and "days_at_quant_rating" not in col_map:
+            col_map["days_at_quant_rating"] = idx
+        elif norm in _SHORT_INTEREST_ALIASES and "short_interest_pct" not in col_map:
+            col_map["short_interest_pct"] = idx
+        elif norm in _WEEK_VOL_SHARES_ALIASES and "week_vol_shares_pct" not in col_map:
+            col_map["week_vol_shares_pct"] = idx
+        elif norm in _DIV_RATE_FWD_ALIASES and "div_rate_fwd" not in col_map:
+            col_map["div_rate_fwd"] = idx
+        elif norm in _DIV_RATE_TTM_ALIASES and "div_rate_ttm" not in col_map:
+            col_map["div_rate_ttm"] = idx
+        elif norm in _PAYOUT_RATIO_ALIASES and "payout_ratio_pct" not in col_map:
+            col_map["payout_ratio_pct"] = idx
+        elif norm in _DIV_FREQUENCY_ALIASES and "div_frequency" not in col_map:
+            col_map["div_frequency"] = idx
+        elif norm in _EX_DIV_DATE_ALIASES and "ex_div_date" not in col_map:
+            col_map["ex_div_date"] = idx
+        elif norm in _DIV_GROWTH_5Y_ALIASES and "div_growth_5y_pct" not in col_map:
+            col_map["div_growth_5y_pct"] = idx
+        elif norm in _CONSECUTIVE_YEARS_ALIASES and "consecutive_years" not in col_map:
+            col_map["consecutive_years"] = idx
+        else:
+            for k, aliases in _STOCK_GRADE_COLUMNS.items():
+                if norm in aliases and f"fg:{k}" not in col_map:
+                    col_map[f"fg:{k}"] = idx
+                    break
+            for k, aliases in _ETF_GRADE_COLUMNS.items():
+                if norm in aliases and f"efg:{k}" not in col_map:
+                    col_map[f"efg:{k}"] = idx
+                    if detected_asset_class is None:
+                        detected_asset_class = ASSET_CLASS_ETF
+                    break
+            for k, aliases in _DIVIDEND_GRADE_COLUMNS.items():
+                if norm in aliases and f"dg:{k}" not in col_map:
+                    col_map[f"dg:{k}"] = idx
+                    break
+            for k, aliases in _OWNERSHIP_PCT_COLUMNS.items():
+                if norm in aliases and f"own:{k}" not in col_map:
+                    col_map[f"own:{k}"] = idx
+                    break
 
     if "symbol" in col_map and "quant_rating" in col_map:
         return col_map, detected_asset_class
@@ -522,9 +757,36 @@ def parse_seeking_alpha_xlsx(
             )
 
         present_columns: Set[str] = set()
-        for opt_col in ("sa_analyst_rating", "wall_street_rating", "quant_ranking", "name"):
+        for opt_col in (
+            "sa_analyst_rating",
+            "wall_street_rating",
+            "quant_ranking",
+            "name",
+            "market_cap",
+            "sector_industry",
+        ):
             if opt_col in col_map:
                 present_columns.add(opt_col)
+        if "_transient_price" in col_map and "_target_return_pct" in col_map:
+            present_columns.add("sa_target_price")
+        if any(
+            k.startswith(("fg:", "efg:", "dg:", "own:"))
+            or k in (
+                "sa_analyst_count",
+                "days_at_quant_rating",
+                "short_interest_pct",
+                "week_vol_shares_pct",
+                "div_rate_fwd",
+                "div_rate_ttm",
+                "payout_ratio_pct",
+                "div_frequency",
+                "ex_div_date",
+                "div_growth_5y_pct",
+                "consecutive_years",
+            )
+            for k in col_map
+        ):
+            present_columns.add("metrics")
         if detected_asset_class is not None:
             present_columns.add("asset_class")
 
@@ -534,6 +796,18 @@ def parse_seeking_alpha_xlsx(
         ws_idx = col_map.get("wall_street_rating")
         rank_idx = col_map.get("quant_ranking")
         name_idx = col_map.get("name")
+        price_idx = col_map.get("_transient_price")
+        tgt_ret_idx = col_map.get("_target_return_pct")
+        mcap_idx = col_map.get("market_cap")
+        ind_idx = col_map.get("sector_industry")
+
+        fg_indices = {k[3:]: idx for k, idx in col_map.items() if k.startswith("fg:")}
+        efg_indices = {k[4:]: idx for k, idx in col_map.items() if k.startswith("efg:")}
+        dg_indices = {k[3:]: idx for k, idx in col_map.items() if k.startswith("dg:")}
+        own_indices = {k[4:]: idx for k, idx in col_map.items() if k.startswith("own:")}
+
+        def _cell(r: Sequence[object], idx: Optional[int]) -> object:
+            return r[idx] if (idx is not None and idx < len(r)) else None
 
         parsed_by_symbol: Dict[str, ParsedQuantRow] = {}
         duplicate_symbols: List[str] = []
@@ -550,37 +824,108 @@ def parse_seeking_alpha_xlsx(
             if not row or all(cell is None or str(cell).strip() == "" for cell in row):
                 continue
 
-            raw_sym_cell = row[sym_idx] if sym_idx < len(row) else None
+            raw_sym_cell = _cell(row, sym_idx)
             symbol = _normalize_symbol(raw_sym_cell)
             if symbol is None:
                 skipped_invalid += 1
                 continue
 
-            raw_quant_cell = row[quant_idx] if quant_idx < len(row) else None
+            raw_quant_cell = _cell(row, quant_idx)
             quant_rating = _parse_rating_score(raw_quant_cell)
             if quant_rating is None:
                 skipped_no_quant += 1
                 continue
 
-            sa_rating = (
-                _parse_rating_score(row[sa_idx])
-                if sa_idx is not None and sa_idx < len(row)
-                else None
-            )
-            ws_rating = (
-                _parse_rating_score(row[ws_idx])
-                if ws_idx is not None and ws_idx < len(row)
-                else None
-            )
-            quant_rank = (
-                _parse_rank_int(row[rank_idx])
-                if rank_idx is not None and rank_idx < len(row)
-                else None
-            )
-            name_val = (
-                _parse_name(row[name_idx])
-                if name_idx is not None and name_idx < len(row)
-                else None
+            sa_rating = _parse_rating_score(_cell(row, sa_idx))
+            ws_rating = _parse_rating_score(_cell(row, ws_idx))
+            quant_rank = _parse_rank_int(_cell(row, rank_idx))
+            name_val = _parse_name(_cell(row, name_idx))
+            mcap_val = _parse_optional_float(_cell(row, mcap_idx))
+            if mcap_val is not None and mcap_val <= 0:
+                mcap_val = None
+            raw_ind = _parse_name(_cell(row, ind_idx))
+            sector_ind = raw_ind[:120] if raw_ind else None
+
+            # Transient Target Price derivation (SA Price is NEVER stored!)
+            sa_target_price: Optional[float] = None
+            if price_idx is not None and tgt_ret_idx is not None:
+                t_price = _parse_optional_float(_cell(row, price_idx))
+                t_ratio = _parse_excel_ratio(_cell(row, tgt_ret_idx))
+                if (
+                    t_price is not None
+                    and t_price > 0
+                    and t_ratio is not None
+                    and SA_TARGET_MIN_RATIO < t_ratio <= SA_TARGET_MAX_RATIO
+                ):
+                    derived = t_price * (1.0 + t_ratio)
+                    if math.isfinite(derived) and derived > 0:
+                        sa_target_price = round(derived, 4)
+
+            # Build structured JSON metrics dict (only populated keys)
+            metrics_dict: Dict[str, object] = {}
+            if fg_indices:
+                fg_vals = {
+                    k: g
+                    for k, idx in fg_indices.items()
+                    if (g := _parse_letter_grade(_cell(row, idx))) is not None
+                }
+                if fg_vals:
+                    metrics_dict["factor_grades"] = fg_vals
+            if efg_indices:
+                efg_vals = {
+                    k: g
+                    for k, idx in efg_indices.items()
+                    if (g := _parse_letter_grade(_cell(row, idx))) is not None
+                }
+                if efg_vals:
+                    metrics_dict["etf_grades"] = efg_vals
+
+            div_dict: Dict[str, object] = {}
+            for k, idx in dg_indices.items():
+                if (g := _parse_letter_grade(_cell(row, idx))) is not None:
+                    div_dict[k] = g
+            if (v := _parse_optional_float(_cell(row, col_map.get("div_rate_fwd")))) is not None and v >= 0:
+                div_dict["rate_fwd"] = round(v, 4)
+            if (v := _parse_optional_float(_cell(row, col_map.get("div_rate_ttm")))) is not None and v >= 0:
+                div_dict["rate_ttm"] = round(v, 4)
+            if (v := _parse_excel_pct(_cell(row, col_map.get("payout_ratio_pct")))) is not None and v >= 0:
+                div_dict["payout_ratio_pct"] = v
+            if (v := _parse_name(_cell(row, col_map.get("div_frequency")))) is not None:
+                div_dict["frequency"] = v[:40]
+            if (v := _parse_excel_date(_cell(row, col_map.get("ex_div_date")))) is not None:
+                div_dict["ex_div_date"] = v
+            if (v := _parse_excel_pct(_cell(row, col_map.get("div_growth_5y_pct")))) is not None:
+                div_dict["div_growth_5y_pct"] = v
+            if (v := _parse_name(_cell(row, col_map.get("consecutive_years")))) is not None:
+                div_dict["consecutive_years"] = v[:40]
+            if div_dict:
+                metrics_dict["dividends"] = div_dict
+
+            if own_indices:
+                own_vals = {
+                    k: v
+                    for k, idx in own_indices.items()
+                    if (v := _parse_excel_pct(_cell(row, idx))) is not None
+                }
+                if own_vals:
+                    metrics_dict["ownership"] = own_vals
+
+            if (v := _parse_optional_int(_cell(row, col_map.get("sa_analyst_count")))) is not None and v >= 0:
+                metrics_dict["sa_analyst_count"] = v
+            if (v := _parse_optional_int(_cell(row, col_map.get("days_at_quant_rating")))) is not None and v >= 0:
+                metrics_dict["days_at_quant_rating"] = v
+            if (v := _parse_excel_pct(_cell(row, col_map.get("short_interest_pct")))) is not None and v >= 0:
+                metrics_dict["short_interest_pct"] = v
+            if (v := _parse_excel_pct(_cell(row, col_map.get("week_vol_shares_pct")))) is not None and v >= 0:
+                metrics_dict["week_vol_shares_pct"] = v
+
+            # Run 3-tier Tax-Trap & Security Guardrails classifier (zero API calls)
+            guardrail = classify_security(
+                symbol=symbol,
+                name=name_val,
+                asset_class=detected_asset_class,
+                sector_industry=sector_ind,
+                market_cap=mcap_val,
             )
 
             if symbol in parsed_by_symbol:
@@ -594,6 +939,12 @@ def parse_seeking_alpha_xlsx(
                 quant_ranking=quant_rank,
                 name=name_val,
                 asset_class=detected_asset_class,
+                market_cap=mcap_val,
+                sector_industry=sector_ind,
+                sa_target_price=sa_target_price,
+                risk_tier=guardrail.risk_tier,
+                risk_flags=guardrail.flags,
+                metrics=metrics_dict if metrics_dict else None,
             )
 
         if duplicate_symbols:
@@ -715,20 +1066,44 @@ class QuantRatingsService:
         insert_fn = sqlite_insert if dialect_name == "sqlite" else pg_insert
 
         present = parsed_upload.present_columns
+        override_map = SecurityGuardrailService(self.session).get_override_map()
 
-        payloads = [
-            {
-                "symbol": r.symbol,
-                "asset_class": r.asset_class,
-                "name": r.name,
-                "quant_rating": r.quant_rating,
-                "sa_analyst_rating": r.sa_analyst_rating,
-                "wall_street_rating": r.wall_street_rating,
-                "quant_ranking": r.quant_ranking,
-                "uploaded_at": ts_utc,
-            }
-            for r in parsed_upload.rows
-        ]
+        payloads = []
+        for r in parsed_upload.rows:
+            ov = override_map.get(r.symbol)
+            if ov is not None:
+                g_res = classify_security(
+                    symbol=r.symbol,
+                    name=r.name,
+                    asset_class=r.asset_class,
+                    sector_industry=r.sector_industry,
+                    market_cap=r.market_cap,
+                    override=ov,
+                )
+                eff_tier = g_res.risk_tier
+                eff_flags = list(g_res.flags) if g_res.flags else None
+            else:
+                eff_tier = r.risk_tier
+                eff_flags = list(r.risk_flags) if r.risk_flags else None
+
+            payloads.append(
+                {
+                    "symbol": r.symbol,
+                    "asset_class": r.asset_class,
+                    "name": r.name,
+                    "quant_rating": r.quant_rating,
+                    "sa_analyst_rating": r.sa_analyst_rating,
+                    "wall_street_rating": r.wall_street_rating,
+                    "quant_ranking": r.quant_ranking,
+                    "uploaded_at": ts_utc,
+                    "market_cap": r.market_cap,
+                    "sector_industry": r.sector_industry,
+                    "sa_target_price": r.sa_target_price,
+                    "risk_tier": eff_tier,
+                    "risk_flags": eff_flags,
+                    "metrics": r.metrics,
+                }
+            )
 
         try:
             for start in range(0, len(payloads), batch_size):
@@ -739,9 +1114,21 @@ class QuantRatingsService:
                     "quant_rating": stmt.excluded.quant_rating,
                     "uploaded_at": stmt.excluded.uploaded_at,
                 }
-                for opt_col in ("sa_analyst_rating", "wall_street_rating", "quant_ranking", "name"):
+                for opt_col in (
+                    "sa_analyst_rating",
+                    "wall_street_rating",
+                    "quant_ranking",
+                    "name",
+                    "market_cap",
+                    "sector_industry",
+                    "sa_target_price",
+                    "metrics",
+                ):
                     if opt_col in present:
                         update_cols[opt_col] = getattr(stmt.excluded, opt_col)
+                if "name" in present or "sector_industry" in present or "market_cap" in present:
+                    update_cols["risk_tier"] = stmt.excluded.risk_tier
+                    update_cols["risk_flags"] = stmt.excluded.risk_flags
                 if "asset_class" in present and parsed_upload.detected_asset_class in (
                     ASSET_CLASS_STOCK,
                     ASSET_CLASS_ETF,
@@ -845,9 +1232,11 @@ class QuantRatingsService:
 
             row_ts_utc = ensure_utc(matched_row.uploaded_at)
             age = now_utc - row_ts_utc
+            stored_flags = tuple(matched_row.risk_flags) if matched_row.risk_flags else ()
 
             if age > cutoff_delta:
                 # Fail closed: NEVER expose numeric ratings past freshness cutoff
+                # Structural risk guardrails remain visible for safety even when ratings expire
                 results[req] = QuantRatingResult(
                     raw_symbol=req,
                     matched_symbol=matched_row.symbol,
@@ -862,6 +1251,12 @@ class QuantRatingsService:
                     is_available=False,
                     max_age_days=effective_max_days,
                     error=f"Quant rating expired (> {effective_max_days} days old)",
+                    market_cap=matched_row.market_cap,
+                    sector_industry=matched_row.sector_industry,
+                    sa_target_price=None,
+                    risk_tier=matched_row.risk_tier,
+                    risk_flags=stored_flags,
+                    metrics=None,
                 )
             else:
                 results[req] = QuantRatingResult(
@@ -878,6 +1273,12 @@ class QuantRatingsService:
                     is_available=True,
                     max_age_days=effective_max_days,
                     error=None,
+                    market_cap=matched_row.market_cap,
+                    sector_industry=matched_row.sector_industry,
+                    sa_target_price=matched_row.sa_target_price,
+                    risk_tier=matched_row.risk_tier,
+                    risk_flags=stored_flags,
+                    metrics=matched_row.metrics if isinstance(matched_row.metrics, dict) else None,
                 )
 
         return results

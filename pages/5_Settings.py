@@ -16,6 +16,7 @@ from csv_parser import ASSET_EQUITY
 from database import SessionLocal
 from market_data_service import MarketDataService
 from models import BrokerageAccounts, PortfolioSnapshots, TickerMappings
+from security_guardrails import FLAG_METADATA, SecurityGuardrailService
 from ui_components import render_sidebar
 
 st.set_page_config(
@@ -335,6 +336,81 @@ else:
                     st.session_state.prefill_raw_symbol = ""
                     st.session_state.prefill_provider_symbol = ""
                     st.rerun()
+
+        # ==========================================================
+        # Section 3: Admin Security Guardrail Overrides (Bundle B)
+        # ==========================================================
+        st.markdown("---")
+        with st.expander("🛡️ Security Guardrail Overrides (Admin)", expanded=False):
+            st.caption(
+                "Manually override the 3-tier Tax-Trap / Security Warning classifier for edge cases "
+                "(e.g., force-flag a newly formed MLP as Tier 1, or mark a converted C-Corp as Exempt/Safe)."
+            )
+            guardrail_svc = SecurityGuardrailService(session)
+            overrides = guardrail_svc.get_all_overrides()
+
+            if overrides:
+                tier_names = {
+                    0: "✅ Exempt / Safe",
+                    1: "🚨 Tier 1 (Tax Trap)",
+                    2: "⚠️ Tier 2 (Caution)",
+                    3: "ℹ️ Tier 3 (Badged)",
+                }
+                ov_h1, ov_h2, ov_h3, ov_h4, ov_h5 = st.columns([1.2, 1.8, 1.8, 2.5, 0.8])
+                ov_h1.markdown("**Symbol**")
+                ov_h2.markdown("**Override Tier**")
+                ov_h3.markdown("**Flag Code**")
+                ov_h4.markdown("**Note**")
+                ov_h5.markdown("**Del**")
+                for ov in overrides:
+                    oc1, oc2, oc3, oc4, oc5 = st.columns([1.2, 1.8, 1.8, 2.5, 0.8])
+                    oc1.code(ov.symbol, language=None)
+                    oc2.write(tier_names.get(ov.override_tier, str(ov.override_tier)))
+                    oc3.write(ov.flag_code or "—")
+                    oc4.caption(ov.note or "—")
+                    with oc5:
+                        if st.button("🗑️", key=f"del_ov_{ov.symbol}", help="Delete override"):
+                            guardrail_svc.delete_override(ov.symbol)
+                            st.success(f"Removed guardrail override for {ov.symbol}.")
+                            st.rerun()
+            else:
+                st.info("No manual guardrail overrides configured.")
+
+            with st.form("add_guardrail_override_form", clear_on_submit=True):
+                of1, of2, of3 = st.columns([1.2, 1.8, 2.0])
+                with of1:
+                    ov_sym = st.text_input("Symbol", placeholder="e.g., ET or KMI")
+                with of2:
+                    ov_tier_choice = st.selectbox(
+                        "Override Tier",
+                        options=[0, 1, 2, 3],
+                        format_func=lambda t: {
+                            0: "0 — Exempt / Safe (Clear Flags)",
+                            1: "1 — Tier 1 (Hard Tax Trap)",
+                            2: "2 — Tier 2 (Structural / Fee Caution)",
+                            3: "3 — Tier 3 (Informational Badge)",
+                        }[t],
+                    )
+                with of3:
+                    flag_choices = [None] + sorted(FLAG_METADATA.keys())
+                    ov_flag_choice = st.selectbox(
+                        "Flag Code (optional for Tier 1–3)",
+                        options=flag_choices,
+                        format_func=lambda c: "Auto / Default for Tier" if c is None else f"{c} ({FLAG_METADATA[c]['short_label']})",
+                    )
+                ov_note = st.text_input("Note (optional)", placeholder="e.g., Converted to C-Corp in 2024")
+                if st.form_submit_button("💾 Save Guardrail Override", type="primary"):
+                    if not ov_sym or not ov_sym.strip():
+                        st.error("Symbol is required.")
+                    else:
+                        guardrail_svc.upsert_override(
+                            symbol=ov_sym.strip().upper(),
+                            override_tier=int(ov_tier_choice),
+                            flag_code=ov_flag_choice,
+                            note=ov_note,
+                        )
+                        st.success(f"Saved guardrail override for **{ov_sym.strip().upper()}**.")
+                        st.rerun()
 
     finally:
         session.close()

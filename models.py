@@ -160,6 +160,11 @@ class TickerQuantRatings(Base):
     wall_street_rating: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     quant_ranking: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     uploaded_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    market_cap: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    sector_industry: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    sa_target_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    risk_tier: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    risk_flags: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
     metrics: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     updated_at: Mapped[datetime.datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -200,3 +205,34 @@ class UserGameplanItems(Base):
     is_completed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default='false')
     completed_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class TickerFundamentalsCache(Base):
+    __tablename__ = 'ticker_fundamentals_cache'
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(20), unique=True, nullable=False, index=True)
+    fetched_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    target_mean_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    target_median_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    target_high_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    target_low_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    analyst_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    recommendation_key: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    recommendation_mean: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    sector: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    industry: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    quote_type: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    latest_analyst_action_date: Mapped[Optional[datetime.date]] = mapped_column(Date, nullable=True)
+    fundamentals: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+
+
+class SecurityFlagOverrides(Base):
+    __tablename__ = 'security_flag_overrides'
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(20), unique=True, nullable=False, index=True)
+    override_tier: Mapped[int] = mapped_column(Integer, nullable=False)  # 0=Force Safe/Exempt, 1/2/3=Force Tier
+    flag_code: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    note: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    updated_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

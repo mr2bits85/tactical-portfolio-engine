@@ -287,6 +287,74 @@ class TestQuantRatings(unittest.TestCase):
         self.assertEqual(status_stale.stock_fresh, 0)
         self.assertEqual(status_stale.stale_count, 1)
 
+    def test_bundle_b_extended_columns_derived_target_and_guardrails(self):
+        now = datetime.datetime(2026, 12, 19, 12, 0, tzinfo=datetime.timezone.utc)
+        wb = _build_xlsx_bytes(
+            {
+                "Screener": [
+                    [
+                        "Symbol", "Company Name", "Price", "Quant Rating", "Target Price Return %",
+                        "Valuation", "Growth", "Profitability", "Momentum", "EPS Rev.",
+                        "Div Safety", "Div Rate FWD", "Payout Ratio", "Frequency", "Ex-Div Date",
+                        "Market Cap", "Sector & Industry", "Short Interest",
+                    ],
+                    # Normal large-cap with valid target return (+63.724% -> $141.22 * 1.63724 = $231.21)
+                    [
+                        "NVDA", "NVIDIA Corporation", 141.22, 3.48, 0.63724,
+                        "B+", "A+", "A+", "D+", "B-",
+                        "A+", 1.0, 0.062, "Quarterly", 46358,
+                        3398176900000, "Semiconductors", 0.0139,
+                    ],
+                    # Broken -100% target bug -> sa_target_price MUST be None!
+                    [
+                        "BUG1", "Buggy Target Corp", 50.0, 4.10, -1.0,
+                        "A", "A", "A", "A", "A",
+                        "-", "-", "-", "-", "-",
+                        2000000000, "Software", 0.02,
+                    ],
+                    # Extreme +10,000% micro-cap outlier -> sa_target_price None + Tier 2 Micro-Cap!
+                    [
+                        "PARA", "Parabolic Technologies, Inc.", 2.26, 2.76, 106.18,
+                        "A+", "B-", "D-", "F", "A-",
+                        "-", "-", "-", "-", "-",
+                        1537222, "Application Software", 0.18,
+                    ],
+                    # Direct MLP -> Tier 1 MLP_K1!
+                    [
+                        "MNR", "Mach Natural Resources LP", 7.17, 2.20, 1.09,
+                        "A+", "F", "C+", "D-", "F",
+                        "D-", 0.88, 1.8817, "Quarterly", 46342,
+                        1221737700, "Oil and Gas Exploration and Production", 0.0066,
+                    ],
+                ]
+            }
+        )
+        parsed = parse_seeking_alpha_xlsx(wb, filename="Stocks_BundleB.xlsx")
+        self.assertEqual(parsed.row_count, 4)
+        self.assertEqual(parsed.guardrail_tier_counts[1], 1)  # MNR
+        self.assertEqual(parsed.guardrail_tier_counts[2], 1)  # PARA
+
+        self.service.upsert_parsed_upload(parsed, uploaded_at=now)
+        res = self.service.get_ratings(["NVDA", "BUG1", "PARA", "MNR"], as_of_utc=now + datetime.timedelta(hours=1))
+
+        nvda = res["NVDA"]
+        self.assertTrue(nvda.is_available)
+        self.assertAlmostEqual(nvda.sa_target_price, 231.211, places=2)
+        self.assertAlmostEqual(nvda.market_cap, 3398176900000.0)
+        self.assertEqual(nvda.sector_industry, "Semiconductors")
+        self.assertIsNone(nvda.risk_tier)
+        self.assertEqual(nvda.metrics["factor_grades"]["growth"], "A+")
+        self.assertAlmostEqual(nvda.metrics["dividends"]["payout_ratio_pct"], 6.2, places=1)
+        self.assertEqual(nvda.metrics["dividends"]["ex_div_date"], "2026-12-02")
+        # Ensure SA export Price is NEVER stored in metrics!
+        self.assertNotIn("price", nvda.metrics)
+
+        self.assertIsNone(res["BUG1"].sa_target_price)
+        self.assertIsNone(res["PARA"].sa_target_price)
+        self.assertEqual(res["PARA"].risk_tier, 2)
+        self.assertEqual(res["MNR"].risk_tier, 1)
+        self.assertIn("MLP_K1", res["MNR"].risk_flags)
+
 
 if __name__ == "__main__":
     unittest.main()

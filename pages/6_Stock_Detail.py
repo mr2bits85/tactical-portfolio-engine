@@ -23,6 +23,11 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from auth import get_current_user, get_or_create_user_record
 from csv_parser import ASSET_EQUITY
 from database import SessionLocal
+from fundamentals_service import (
+    DEFAULT_FUNDAMENTALS_TTL_HOURS,
+    FundamentalsService,
+    resolve_target_price,
+)
 from market_data_service import DEFAULT_MAX_AGE_MINUTES, EASTERN_TZ, MarketDataService
 from models import BrokerageAccounts, PortfolioSnapshots
 from portfolio_strategy_service import (
@@ -43,6 +48,10 @@ from portfolio_strategy_service import (
     evaluate_pass2_technicals,
 )
 from quant_ratings_service import QUANT_RATING_MAX_AGE_DAYS, QuantRatingsService
+from security_guardrails import (
+    SecurityGuardrailService,
+    classify_security,
+)
 from ui_components import (
     format_et_timestamp,
     format_market_value_cell,
@@ -87,6 +96,35 @@ def _fmt_qty(value: Optional[float]) -> str:
     if num.is_integer():
         return f"{int(num):,}"
     return f"{num:,.4f}".rstrip("0").rstrip(".")
+
+
+def _fmt_large_usd(value: Optional[float]) -> str:
+    if value is None or pd.isna(value):
+        return "—"
+    num = float(value)
+    sign = "-" if num < 0 else ""
+    a = abs(num)
+    if a >= 1e12:
+        return f"{sign}${a / 1e12:.2f}T"
+    if a >= 1e9:
+        return f"{sign}${a / 1e9:.2f}B"
+    if a >= 1e6:
+        return f"{sign}${a / 1e6:.1f}M"
+    return f"{sign}${a:,.0f}"
+
+
+def _grade_pill_html(label: str, grade: Optional[str]) -> str:
+    if not grade:
+        return ""
+    letter = grade[0].upper()
+    cls = {
+        "A": "grade-a",
+        "B": "grade-b",
+        "C": "grade-c",
+        "D": "grade-d",
+        "F": "grade-f",
+    }.get(letter, "grade-c")
+    return f'<span class="grade-pill {cls}">{html.escape(label)}: <strong>{html.escape(grade)}</strong></span>'
 
 
 def _get_cached_market_regime(
@@ -307,8 +345,12 @@ try:
     market_service = MarketDataService(session)
     quant_service = QuantRatingsService(session)
     strategy_service = PortfolioStrategyService(session)
+    fundamentals_service = FundamentalsService(session)
+    guardrail_service = SecurityGuardrailService(session)
 
-    with st.spinner(f"Loading live quote, Seeking Alpha ratings, and 2-year daily history for {symbol}..."):
+    force_fund_refresh = bool(st.session_state.pop(f"force_fund_refresh_{symbol}", False))
+
+    with st.spinner(f"Loading live quote, Seeking Alpha ratings, fundamentals, and 2-year history for {symbol}..."):
         quote = market_service.get_quote(
             symbol,
             broker_name=None,
@@ -322,6 +364,83 @@ try:
             broker_name=None,
         )
         quant_res = quant_service.get_rating(symbol, broker_name=None)
+        fund_snap = fundamentals_service.get_fundamentals(
+            symbol,
+            broker_name=None,
+            auto_fetch=True,
+            force_refresh=force_fund_refresh,
+            include_recency=True,
+        )
+
+    if fund_snap.cooldown_remaining_seconds > 0:
+        mins = max(1, (fund_snap.cooldown_remaining_seconds + 59) // 60)
+        st.info(
+            f"⏳ Analyst/fundamentals refresh cooldown active (~{mins} min remaining) to protect Yahoo Finance rate limits."
+        )
+
+    # 3-Tier Tax-Trap & Security Warning Classifier (combines SA + yfinance summary + Admin Override)
+    ov_map = guardrail_service.get_override_map()
+    f_meta = fund_snap.fundamentals if (fund_snap.is_available and fund_snap.fundamentals) else {}
+    eff_name = (
+        (quant_res.name if quant_res else None)
+        or f_meta.get("longName")
+        or f_meta.get("shortName")
+    )
+    eff_ac = (
+        (quant_res.asset_class if quant_res else None)
+        or ("ETF" if (fund_snap.quote_type or "").upper() == "ETF" else None)
+    )
+    eff_ind = (quant_res.sector_industry if quant_res else None) or fund_snap.industry or f_meta.get("category")
+    eff_mcap = (quant_res.market_cap if quant_res else None) or f_meta.get("marketCap")
+
+    guardrail = classify_security(
+        symbol=symbol,
+        name=eff_name,
+        asset_class=eff_ac,
+        sector_industry=eff_ind,
+        market_cap=eff_mcap,
+        summary_flags=fund_snap.summary_risk_flags,
+        override=ov_map.get(symbol),
+    )
+
+    # Unmistakable Top-of-Page Guardrail Warning Banners
+    if guardrail.is_flagged:
+        details_list = guardrail.flag_details()
+        if guardrail.risk_tier == 1:
+            items_html = "".join(
+                f"<div><strong>{html.escape(str(d['badge']))} — {html.escape(str(d['title']))}:</strong> "
+                f"{html.escape(str(d['detail']))}</div>"
+                for d in details_list
+            )
+            st.markdown(
+                f'<div class="guardrail-banner-t1">'
+                f'<div style="font-size:1.05rem;font-weight:800;margin-bottom:0.35rem;">'
+                f'🚨 HIGH-RISK TAX TRAP WARNING — DO NOT BUY WITHOUT TAX REVIEW</div>'
+                f'{items_html}</div>',
+                unsafe_allow_html=True,
+            )
+        elif guardrail.risk_tier == 2:
+            items_html = "".join(
+                f"<div><strong>{html.escape(str(d['badge']))} — {html.escape(str(d['title']))}:</strong> "
+                f"{html.escape(str(d['detail']))}</div>"
+                for d in details_list
+            )
+            st.markdown(
+                f'<div class="guardrail-banner-t2">'
+                f'<div style="font-size:0.98rem;font-weight:700;margin-bottom:0.25rem;">'
+                f'⚠️ Structural / Fee / Liquidity Caution</div>'
+                f'{items_html}</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            items_html = "".join(
+                f"<div><strong>{html.escape(str(d['badge']))}:</strong> {html.escape(str(d['detail']))}</div>"
+                for d in details_list
+            )
+            st.markdown(
+                f'<div class="guardrail-banner-t3">{items_html}</div>',
+                unsafe_allow_html=True,
+            )
 
     live_price = quote.price if (quote is not None and quote.is_available) else None
     tech = compute_stock_technicals(
@@ -387,6 +506,189 @@ try:
             unsafe_allow_html=True,
         )
         render_quant_rating_breakdown(quant_res)
+
+        # Bundle B: Seeking Alpha Factor Grades, Dividends & Optional Ownership Flow
+        q_metrics = quant_res.metrics if (quant_res and quant_res.is_available and isinstance(quant_res.metrics, dict)) else {}
+        if q_metrics:
+            fg = q_metrics.get("factor_grades") or {}
+            efg = q_metrics.get("etf_grades") or {}
+            pills: List[str] = []
+            if fg:
+                for k, lbl in (
+                    ("valuation", "Valuation"),
+                    ("growth", "Growth"),
+                    ("profitability", "Profitability"),
+                    ("momentum", "Momentum"),
+                    ("eps_revisions", "EPS Rev."),
+                ):
+                    pills.append(_grade_pill_html(lbl, fg.get(k)))
+            elif efg:
+                for k, lbl in (
+                    ("etf_momentum", "Momentum"),
+                    ("etf_expenses", "Expenses"),
+                    ("etf_dividends", "Dividends"),
+                    ("etf_risk", "Risk"),
+                    ("etf_liquidity", "Liquidity"),
+                ):
+                    pills.append(_grade_pill_html(lbl, efg.get(k)))
+            pills = [p for p in pills if p]
+            if pills:
+                st.markdown(f'<div class="grade-strip">{"".join(pills)}</div>', unsafe_allow_html=True)
+
+            meta_bits: List[str] = []
+            if eff_ind:
+                meta_bits.append(f"**Industry / Sub-Class:** {eff_ind}")
+            if eff_mcap:
+                cap_lbl = "AUM" if eff_ac == "ETF" else "Market Cap"
+                meta_bits.append(f"**{cap_lbl}:** {_fmt_large_usd(eff_mcap)}")
+            if q_metrics.get("days_at_quant_rating") is not None:
+                meta_bits.append(f"**Days at Rating:** {q_metrics['days_at_quant_rating']}")
+            if q_metrics.get("short_interest_pct") is not None:
+                meta_bits.append(f"**Short Int:** {q_metrics['short_interest_pct']:.2f}%")
+            if meta_bits:
+                st.caption(" · ".join(meta_bits))
+
+    # ==========================================================
+    # Section 1A: Wall Street Consensus, Fundamentals & Dividends (Bundle B)
+    # ==========================================================
+    st.markdown("---")
+    ws_hdr, ws_btn_col = st.columns([4.0, 1.4])
+    with ws_hdr:
+        st.subheader("🏦 Wall Street Consensus, Fundamentals & Dividends")
+        cache_ts_txt = fund_snap.fetched_at_et_str if fund_snap.is_available else "Unavailable"
+        st.caption(
+            f"Shared {DEFAULT_FUNDAMENTALS_TTL_HOURS}h Postgres cache (never re-pulled on Price Refresh) · "
+            f"Fundamentals Fetched: **{cache_ts_txt}**"
+        )
+    with ws_btn_col:
+        st.write("")
+        if st.button(
+            "🔄 Refresh Fundamentals",
+            use_container_width=True,
+            key=f"detail_refresh_fund_{symbol}",
+            help="Manual single-ticker refresh (5-min cooldown).",
+        ):
+            st.session_state[f"force_fund_refresh_{symbol}"] = True
+            st.rerun()
+
+    resolved_tgt = resolve_target_price(live_price, fund_snap, quant_res)
+    f_col1, f_col2, f_col3 = st.columns(3)
+
+    with f_col1:
+        with st.container(border=True):
+            st.markdown("#### 🎯 Wall Street Price Targets")
+            if resolved_tgt.target_price is not None:
+                up_str = (
+                    f" ({resolved_tgt.live_upside_pct:+.1f}% vs live)"
+                    if resolved_tgt.live_upside_pct is not None
+                    else ""
+                )
+                st.write(f"**Consensus Target:** {_fmt_currency(resolved_tgt.target_price)}{up_str}")
+                if resolved_tgt.target_low is not None and resolved_tgt.target_high is not None:
+                    st.write(
+                        f"**Range (Low – High):** {_fmt_currency(resolved_tgt.target_low)} – "
+                        f"{_fmt_currency(resolved_tgt.target_high)}"
+                    )
+                if fund_snap.is_available and fund_snap.target_median_price is not None:
+                    st.write(f"**Median Target:** {_fmt_currency(fund_snap.target_median_price)}")
+                if fund_snap.is_available and fund_snap.recommendation_key:
+                    rec_mean = f" ({fund_snap.recommendation_mean:.2f}/5)" if fund_snap.recommendation_mean else ""
+                    st.write(f"**Consensus Rating:** {fund_snap.recommendation_key.upper()}{rec_mean}")
+                if resolved_tgt.latest_action_date is not None:
+                    st.write(f"**Latest Analyst Revision:** {resolved_tgt.latest_action_date.isoformat()}")
+                st.caption(f"Source: {resolved_tgt.source_label}")
+                if resolved_tgt.low_coverage_warning:
+                    st.caption("⚠️ Low or unknown analyst coverage — treat target as directional only.")
+            else:
+                st.caption("No Wall Street price target available for this security.")
+
+    with f_col2:
+        with st.container(border=True):
+            st.markdown("#### 📊 Key Fundamentals (Cached)")
+            if fund_snap.is_available and f_meta:
+                if eff_ac == "ETF":
+                    exp_ratio = f_meta.get("netExpenseRatio")
+                    st.write(f"**Net Expense Ratio:** {f'{exp_ratio:.2f}%' if exp_ratio is not None else '—'}")
+                    st.write(f"**Category:** {f_meta.get('category') or eff_ind or '—'}")
+                    st.write(f"**Trailing P/E:** {_fmt_num(f_meta.get('trailingPE'), 1)}")
+                    st.write(f"**Beta:** {_fmt_num(f_meta.get('beta'), 2)}")
+                else:
+                    st.write(
+                        f"**Fwd / Trail P/E:** {_fmt_num(f_meta.get('forwardPE'), 1)} / "
+                        f"{_fmt_num(f_meta.get('trailingPE'), 1)}"
+                    )
+                    st.write(
+                        f"**PEG Ratio / Beta:** {_fmt_num(f_meta.get('pegRatio'), 2)} / "
+                        f"{_fmt_num(f_meta.get('beta'), 2)}"
+                    )
+                    rev_g = f_meta.get("revenueGrowth")
+                    earn_g = f_meta.get("earningsGrowth")
+                    st.write(
+                        f"**Rev / Earn Growth:** "
+                        f"{f'{rev_g * 100:+.1f}%' if rev_g is not None else '—'} / "
+                        f"{f'{earn_g * 100:+.1f}%' if earn_g is not None else '—'}"
+                    )
+                    roe = f_meta.get("returnOnEquity")
+                    inst = f_meta.get("heldPercentInstitutions")
+                    st.write(
+                        f"**ROE / Inst. Owned:** "
+                        f"{f'{roe * 100:.1f}%' if roe is not None else '—'} / "
+                        f"{f'{inst * 100:.1f}%' if inst is not None else '—'}"
+                    )
+                    st.write(
+                        f"**Free Cash Flow / Cash:** {_fmt_large_usd(f_meta.get('freeCashflow'))} / "
+                        f"{_fmt_large_usd(f_meta.get('totalCash'))}"
+                    )
+                    if f_meta.get("earningsDate"):
+                        st.write(f"**Next Earnings Est.:** {f_meta['earningsDate']}")
+            else:
+                st.caption(f"Fundamentals unavailable ({fund_snap.error or 'not cached'}).")
+
+    with f_col3:
+        with st.container(border=True):
+            st.markdown("#### 💵 Dividends & Ownership")
+            sa_div = q_metrics.get("dividends") if isinstance(q_metrics.get("dividends"), dict) else {}
+            div_rate = sa_div.get("rate_fwd") or sa_div.get("rate_ttm") or f_meta.get("dividendRate")
+            live_yield_pct = (
+                (float(div_rate) / live_price) * 100.0
+                if (div_rate is not None and float(div_rate) > 0 and live_price is not None and live_price > 0)
+                else None
+            )
+            payout_pct = sa_div.get("payout_ratio_pct")
+            if payout_pct is None and f_meta.get("payoutRatio") is not None:
+                payout_pct = round(float(f_meta["payoutRatio"]) * 100.0, 1)
+
+            if div_rate is not None and float(div_rate) > 0:
+                y_str = f"{live_yield_pct:.2f}% (live)" if live_yield_pct is not None else "—"
+                st.write(f"**Annual Div Rate / Yield:** {_fmt_currency(div_rate)} · **{y_str}**")
+                if payout_pct is not None:
+                    p_flag = " ⚠️ High payout (income-focused)" if payout_pct > 65.0 else ""
+                    st.write(f"**Payout Ratio:** {payout_pct:.1f}%{p_flag}")
+                if sa_div.get("frequency"):
+                    st.write(f"**Frequency:** {sa_div['frequency']}")
+                if sa_div.get("ex_div_date") or f_meta.get("exDividendDate"):
+                    st.write(f"**Ex-Div Date:** {sa_div.get('ex_div_date') or f_meta.get('exDividendDate')}")
+                if sa_div.get("consecutive_years"):
+                    st.write(f"**Consecutive Growth:** {sa_div['consecutive_years']}")
+                d_pills = [
+                    _grade_pill_html("Safety", sa_div.get("div_safety")),
+                    _grade_pill_html("Growth", sa_div.get("div_growth")),
+                ]
+                d_pills = [p for p in d_pills if p]
+                if d_pills:
+                    st.markdown(f'<div class="grade-strip">{"".join(d_pills)}</div>', unsafe_allow_html=True)
+            else:
+                st.caption("No regular cash dividend reported (growth / reinvestment focused).")
+
+            sa_own = q_metrics.get("ownership") if isinstance(q_metrics.get("ownership"), dict) else {}
+            if sa_own:
+                own_bits = []
+                if sa_own.get("inst_total_last_qtr_pct") is not None:
+                    own_bits.append(f"Inst Qtr: {sa_own['inst_total_last_qtr_pct']:+.2f}%")
+                if sa_own.get("insiders_bought_last_qtr_pct") is not None:
+                    own_bits.append(f"Insiders Bought Qtr: {sa_own['insiders_bought_last_qtr_pct']:.2f}%")
+                if own_bits:
+                    st.caption(" · ".join(own_bits))
 
     # ==========================================================
     # Section 1B: 3-Pass Assessment (Pass 1 Quality & RS + Pass 2 Zones)
