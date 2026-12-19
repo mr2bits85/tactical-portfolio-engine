@@ -244,6 +244,9 @@ def clear_user_portfolio_data(
             for row in settings_rows:
                 if clear_buckets and row.category and row.category != "Unassigned":
                     row.category = "Unassigned"
+                    row.thesis_status = None
+                    row.thesis_guardrail_price = None
+                    row.thesis_decided_at = None
                     buckets_cleared += 1
                 if clear_convictions and (
                     row.conviction_score is not None or row.conviction_updated_at is not None

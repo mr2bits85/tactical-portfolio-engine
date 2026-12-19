@@ -158,14 +158,14 @@ try:
                             st.error(f"Error parsing CSV: {exc}")
                             st.session_state.parsed_upload = None
 
-        # Step 2: Review Preview
+        # Step 2: Combined Preview, Missing-Account Safety Check & Final Save
         elif st.session_state.upload_step == 2:
             parsed_upload: Optional[ParsedPortfolioUpload] = st.session_state.parsed_upload
             if parsed_upload is None:
                 _reset_portfolio_upload_state()
                 st.rerun()
 
-            st.markdown("### Step 2: Preview Incoming Holdings")
+            st.markdown("### Step 2: Preview & Confirm Portfolio Holdings")
 
             export_ts_label = (
                 format_et_timestamp(parsed_upload.exported_at)
@@ -186,45 +186,7 @@ try:
                     for w in parsed_upload.warnings:
                         st.write(f"- {w}")
 
-            for acct_name, holdings in parsed_upload.accounts.items():
-                st.markdown(f"#### Account: `{acct_name}` ({len(holdings)} position(s))")
-                preview_rows = [
-                    {
-                        "Symbol": h["symbol"],
-                        "Type": h["asset_type"],
-                        "Quantity": _fmt_qty(h["quantity"]),
-                        "Avg Cost": _fmt_currency(h["avg_cost"]),
-                        "Basis": _fmt_currency(h["basis"]),
-                        "Description": h["description"] or "",
-                    }
-                    for h in holdings
-                ]
-                st.dataframe(pd.DataFrame(preview_rows), use_container_width=True, hide_index=True)
-
-            col1, col2 = st.columns(2)
-            with col1:
-                if st.button(
-                    "Accept Preview & Continue to Confirmation",
-                    type="primary",
-                    key="accept_preview_btn",
-                ):
-                    st.session_state.upload_step = 3
-                    st.rerun()
-            with col2:
-                if st.button("Reject & Start Over", key="reject_preview_btn"):
-                    _reset_portfolio_upload_state()
-                    st.rerun()
-
-        # Step 3: Confirm & Smart Missing-Account Safety Guard
-        elif st.session_state.upload_step == 3:
-            parsed_upload = st.session_state.parsed_upload
-            if parsed_upload is None:
-                _reset_portfolio_upload_state()
-                st.rerun()
-
-            st.markdown("### Step 3: Confirm & Save Portfolio State")
-
-            # Check existing Fidelity accounts for this user so we only warn when appropriate
+            # Check existing Fidelity accounts for this user so we warn ONLY when previously stored accounts have 0 holdings
             from sqlalchemy import select as _sa_select
             from models import BrokerageAccounts as _BrokerageAccounts
 
@@ -245,31 +207,8 @@ try:
                 broker_name="Fidelity",
             )
 
-            summary_rows = []
-            for acct_name, holdings in parsed_upload.accounts.items():
-                eq_cnt = sum(1 for h in holdings if h["asset_type"] == ASSET_EQUITY)
-                cash_cnt = sum(1 for h in holdings if h["asset_type"] == ASSET_CASH)
-                opt_cnt = sum(1 for h in holdings if h["asset_type"] == ASSET_OPTION)
-                action_label = (
-                    "New Account"
-                    if acct_name not in existing_acct_nums
-                    else "Update Holdings"
-                )
-                summary_rows.append(
-                    {
-                        "Account": acct_name,
-                        "Total Positions": len(holdings),
-                        "Equities": eq_cnt,
-                        "Cash": cash_cnt,
-                        "Options": opt_cnt,
-                        "Action": action_label,
-                    }
-                )
-            st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
-
             accounts_to_wipe: List[str] = []
             if missing_accounts:
-                st.markdown("---")
                 st.warning(
                     "⚠️ **Warning:** The accounts listed below had 0 holdings in the CSV uploaded. "
                     "Verify that these accounts are no longer active before proceeding. "
@@ -286,13 +225,29 @@ try:
                 st.dataframe(pd.DataFrame(missing_table), use_container_width=True, hide_index=True)
                 accounts_to_wipe = [m["account_number"] for m in missing_accounts]
 
+            for acct_name, holdings in parsed_upload.accounts.items():
+                acct_tag = "New Account" if acct_name not in existing_acct_nums else "Update Holdings"
+                st.markdown(f"#### Account: `{acct_name}` ({len(holdings)} position(s) · {acct_tag})")
+                preview_rows = [
+                    {
+                        "Symbol": h["symbol"],
+                        "Type": h["asset_type"],
+                        "Quantity": _fmt_qty(h["quantity"]),
+                        "Avg Cost": _fmt_currency(h["avg_cost"]),
+                        "Basis": _fmt_currency(h["basis"]),
+                        "Description": h["description"] or "",
+                    }
+                    for h in holdings
+                ]
+                st.dataframe(pd.DataFrame(preview_rows), use_container_width=True, hide_index=True)
+
             confirm_btn_label = (
-                "Confirm & Save Portfolio"
+                "✅ Confirm & Save Portfolio"
                 if is_first_upload
                 else (
-                    "Confirm & Continue (Wipe Empty Accounts)"
+                    "✅ Confirm & Save (Wipe Empty Accounts)"
                     if missing_accounts
-                    else "Confirm & Update Portfolio"
+                    else "✅ Confirm & Update Portfolio"
                 )
             )
 
@@ -323,7 +278,7 @@ try:
                         session.rollback()
                         st.error(f"Error saving portfolio state: {exc}")
             with col2:
-                if st.button("Back / Cancel", key="cancel_override_btn"):
+                if st.button("Reject & Start Over", key="reject_preview_btn"):
                     _reset_portfolio_upload_state()
                     st.rerun()
 

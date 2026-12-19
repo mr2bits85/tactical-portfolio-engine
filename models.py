@@ -31,6 +31,9 @@ class UserTickerSettings(Base):
     custom_stop_loss: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     conviction_score: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # 1-5 user conviction
     conviction_updated_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    thesis_status: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)  # INTACT, EXIT_PLAN, or None
+    thesis_guardrail_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # Re-trigger floor (< live_price)
+    thesis_decided_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
 class BrokerageAccounts(Base):
@@ -184,3 +187,16 @@ class AdjustedOptionDefinitions(Base):
     occ_symbol: Mapped[str] = mapped_column(String(30), nullable=False)
     shares_per_contract: Mapped[int] = mapped_column(Integer, nullable=False)
     cash_deliverable: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+
+
+class UserGameplanItems(Base):
+    __tablename__ = 'user_gameplan_items'
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    symbol: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default='0')
+    is_completed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default='false')
+    completed_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

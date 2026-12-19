@@ -39,6 +39,7 @@ def render_sidebar(current_user: Any) -> None:
 
         st.markdown("---")
         st.page_link("app.py", label="📊 Dashboard", icon="🏠")
+        st.page_link("pages/0_Action_Center.py", label="🎯 Action Center", icon="🎯")
         st.page_link("pages/1_Portfolio.py", label="📈 Portfolio", icon="📁")
         st.page_link("pages/2_Uploads.py", label="📤 Uploads", icon="📤")
         st.page_link("pages/3_TQQQ_Manager.py", label="📊 TQQQ Manager", icon="📈")

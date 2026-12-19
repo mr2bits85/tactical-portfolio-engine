@@ -876,6 +876,90 @@ h1, h2, h3 {
     color: #0f172a;
 }
 
+/* Bundle A: Early Recovery, Bracketed Confirmation Add & Action Center Gameplan */
+.action-badge.posture-recovery {
+    background-color: #e0f2fe;
+    color: #075985;
+    border: 1px solid #bae6fd;
+}
+
+.action-badge.thesis-confirmed {
+    background-color: #dcfce7;
+    color: #166534;
+    border: 1px solid #86efac;
+}
+
+.action-badge.thesis-exit {
+    background-color: #ffedd5;
+    color: #9a3412;
+    border: 1px solid #fdba74;
+}
+
+.zone-box.zone-confirm {
+    background-color: #eff6ff;
+    border-color: #bfdbfe;
+}
+
+.zone-strip.zone-strip-3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.action-plan-grid.plan-single {
+    grid-template-columns: 1fr;
+}
+
+.gameplan-row-text {
+    font-size: 0.92rem;
+    color: #0f172a;
+    line-height: 1.4;
+    padding-top: 0.22rem;
+    user-select: text;
+}
+
+.gameplan-sym-pill {
+    display: inline-block;
+    font-size: 0.76rem;
+    font-weight: 700;
+    padding: 0.1rem 0.45rem;
+    margin-right: 0.4rem;
+    border-radius: 9999px;
+    background-color: #dbeafe;
+    color: #1e40af;
+    vertical-align: middle;
+}
+
+.gameplan-card {
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-left: 4px solid #2563eb;
+    border-radius: 0.55rem;
+    padding: 0.65rem 0.9rem;
+    margin-bottom: 0.45rem;
+}
+
+.action-queue-row {
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 0.55rem;
+    padding: 0.7rem 0.95rem;
+    margin-bottom: 0.5rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+}
+
+.action-queue-row.queue-urgent {
+    border-left: 4px solid #dc2626;
+}
+
+.action-queue-row.queue-opportunity {
+    border-left: 4px solid #16a34a;
+}
+
+.action-queue-row.queue-on-track {
+    border-left: 4px solid #2563eb;
+}
+
 @media (max-width: 900px) {
     .regime-strip,
     .zone-strip,

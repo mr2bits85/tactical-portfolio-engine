@@ -29,7 +29,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from market_data_service import ensure_utc, format_et_timestamp
-from models import RecommendationActions, UserTickerSettings
+from models import RecommendationActions, UserGameplanItems, UserTickerSettings
 from quant_ratings_service import QuantRatingResult
 
 # ---------------------------------------------------------------------------
@@ -78,12 +78,17 @@ CONVICTION_MAX_AGE_DAYS: int = 30
 CONVICTION_LABELS: Dict[int, str] = {
     1: "1 — Bearish / Exit",
     2: "2 — Low Conviction",
-    3: "3 — Moderate / Hold",
+    3: "3 — Neutral / Hold",
     4: "4 — High Conviction",
-    5: "5 — Highest Conviction",
+    5: "5 — Max Conviction",
 }
 RS_OUTPERFORM_THRESHOLD_PCT: float = 2.0
 RS_LAG_THRESHOLD_PCT: float = -2.0
+
+# Core Thesis Review Decisions (Bundle A)
+THESIS_INTACT: str = "INTACT"
+THESIS_EXIT_PLAN: str = "EXIT_PLAN"
+THESIS_RECHECK_DAYS: int = 45
 
 # Pass 1 Quality Grades
 QUALITY_STRONG: str = "Strong"
@@ -93,6 +98,7 @@ QUALITY_WEAK: str = "Weak / Review"
 # Pass 2 Technical Postures
 POSTURE_BUY_ZONE: str = "PULLBACK_BUY_ZONE"
 POSTURE_UPTREND: str = "UPTREND_HOLD"
+POSTURE_RECOVERY: str = "EARLY_RECOVERY"
 POSTURE_EXTENDED: str = "EXTENDED_TRIM_ZONE"
 POSTURE_WEAK: str = "WEAK_BELOW_50SMA"
 POSTURE_FALLING_KNIFE: str = "FALLING_KNIFE"
@@ -144,6 +150,7 @@ class StockTechnicals:
     is_available: bool
     error: Optional[str] = None
     low_10: Optional[float] = None
+    high_20: Optional[float] = None
     ret_20d_pct: Optional[float] = None
     ret_60d_pct: Optional[float] = None
 
@@ -186,7 +193,21 @@ class UserConvictionResult:
             return CONVICTION_LABELS[self.score]
         if self.is_expired:
             return "Expired — Reconfirm"
-        return "Not Set"
+        return "Not Rated"
+
+
+@dataclass(frozen=True)
+class UserThesisDecision:
+    """Resolved Core Thesis Review decision with 45-day live re-evaluation & guardrail protection."""
+
+    status: Optional[str]              # 'INTACT', 'EXIT_PLAN', or None
+    guardrail_price: Optional[float]   # Locked support floor (< live_price at decision time)
+    decided_at: Optional[datetime]
+    expires_at: Optional[datetime]
+    is_active: bool                    # True only when active and NOT retriggered/expired/healed
+    is_retriggered: bool               # True when guardrail broke, Quant < 2.5, or 45d expired while impaired
+    retrigger_reason: Optional[str] = None
+    recheck_days: int = THESIS_RECHECK_DAYS
 
 
 @dataclass(frozen=True)
@@ -221,6 +242,8 @@ class Pass2TechnicalResult:
     trim_zone_start: Optional[float]
     trim_zone_label: str
     forward_add_note: str
+    confirm_add_price: Optional[float] = None
+    confirm_add_label: str = "—"
 
 
 @dataclass(frozen=True)
@@ -260,7 +283,7 @@ class AccountExecutionPlan:
 
 @dataclass(frozen=True)
 class PriceZones:
-    """Actionable price zones for a Core holding (Review Floor, Buy Zone, Trim Zone)."""
+    """Actionable price zones for a Core holding (Present-Tense Floor, Pullback/Confirm Add, Trim Zone)."""
 
     review_floor: Optional[float]
     review_floor_label: str
@@ -269,6 +292,8 @@ class PriceZones:
     buy_zone_label: str
     trim_zone_start: Optional[float]
     trim_zone_label: str
+    confirm_add_price: Optional[float] = None
+    confirm_add_label: str = "—"
 
 
 @dataclass(frozen=True)
@@ -298,6 +323,8 @@ class CoreEvaluation:
     forward_add_note: str
     zones: PriceZones
     review_reasons: Tuple[str, ...] = ()
+    thesis_decision: Optional[UserThesisDecision] = None
+    has_review_trigger: bool = False
 
 
 @dataclass(frozen=True)
@@ -483,6 +510,7 @@ def compute_stock_technicals(
     sma_200 = _safe_float(close.rolling(200).mean().iloc[-1]) if n_bars >= 200 else None
     high_52 = _safe_float(high.tail(252).max())
     low_10 = _safe_float(low.tail(10).min())
+    high_20 = _safe_float(high.tail(20).max())
 
     # Trailing 20-day and 60-day returns (for Relative Strength vs. SPY)
     ref_close = live_price if (live_price is not None and live_price > 0) else _safe_float(close.iloc[-1])
@@ -567,16 +595,41 @@ def compute_stock_technicals(
     plus_di = _safe_float(plus_di_s.iloc[-1]) if n_bars >= 14 else None
     minus_di = _safe_float(minus_di_s.iloc[-1]) if n_bars >= 14 else None
 
-    # Falling Knife pre-filter
+    ref_price = live_price if (live_price is not None and live_price > 0) else _safe_float(close.iloc[-1])
+
+    # Present-tense Falling Knife pre-filter:
+    # A stock trading ABOVE its 20 EMA or 50 SMA is NOT a falling knife, even if the
+    # lagging 50-day SMA slope is still negative from an earlier selloff (e.g., V-recovery).
+    below_short_term_mas = False
+    if ref_price is not None:
+        if ema_20 is not None and sma_50 is not None:
+            below_short_term_mas = ref_price < ema_20 and ref_price < sma_50
+        elif ema_20 is not None:
+            below_short_term_mas = ref_price < ema_20
+        elif sma_50 is not None:
+            below_short_term_mas = ref_price < sma_50
+
+    momentum_bearish = bool(
+        (rsi_14 is not None and rsi_14 < 45.0)
+        or (macd_line is not None and macd_signal is not None and macd_line < macd_signal)
+        or (minus_di is not None and plus_di is not None and minus_di > plus_di)
+    )
+    has_momentum_inputs = (rsi_14 is not None) or (macd_line is not None and macd_signal is not None)
+
     falling_knife = False
-    if sma_50_slope_pct is not None:
-        if sma_50_slope_pct < FALLING_KNIFE_SLOPE_PCT:
+    if below_short_term_mas and sma_50_slope_pct is not None:
+        if sma_50_slope_pct < FALLING_KNIFE_SLOPE_PCT and (momentum_bearish or not has_momentum_inputs):
             falling_knife = True
         elif sma_50_slope_pct < 0.0 and rsi_14 is not None and rsi_14 < FALLING_KNIFE_RSI:
             falling_knife = True
 
-    ref_price = live_price if (live_price is not None and live_price > 0) else _safe_float(close.iloc[-1])
-    trend_label = _classify_trend_label(ref_price, sma_50, sma_50_slope_pct, falling_knife)
+    trend_label = _classify_trend_label(
+        ref_price,
+        sma_50,
+        sma_50_slope_pct,
+        falling_knife,
+        ema_20=ema_20,
+    )
 
     return StockTechnicals(
         symbol=sym,
@@ -601,6 +654,7 @@ def compute_stock_technicals(
         is_available=True,
         error=None,
         low_10=low_10,
+        high_20=high_20,
         ret_20d_pct=ret_20d_pct,
         ret_60d_pct=ret_60d_pct,
     )
@@ -611,6 +665,7 @@ def _classify_trend_label(
     sma_50: Optional[float],
     slope_pct: Optional[float],
     falling_knife: bool,
+    ema_20: Optional[float] = None,
 ) -> str:
     if falling_knife:
         return "🔪 Falling Knife"
@@ -618,6 +673,10 @@ def _classify_trend_label(
         return "➡️ Developing"
     if price > sma_50 and slope_pct > 0.0:
         return "📈 Uptrend"
+    if price >= sma_50 and slope_pct <= 0.0:
+        return "🔄 Early Recovery"
+    if ema_20 is not None and price > ema_20 and price < sma_50 and slope_pct <= 0.0:
+        return "🔄 Early Recovery"
     if price <= sma_50 and slope_pct > 0.0:
         return "🔄 Pullback in Uptrend"
     if price < sma_50 and slope_pct < 0.0:
@@ -940,6 +999,17 @@ def evaluate_pass1_quality(
 
     # Classify Objective Quality Grade
     low_quant = quant_score is not None and quant_score < CORE_MIN_QUANT_RATING
+    is_recovering_above_mas = bool(
+        live_price is not None
+        and live_price > 0
+        and tech_ok
+        and technicals is not None
+        and not technicals.is_falling_knife
+        and technicals.ema_20 is not None
+        and live_price > technicals.ema_20
+        and (technicals.sma_50 is None or live_price >= technicals.sma_50)
+    )
+
     if low_quant or (below_200 and (rs_label == "Lagging" or deep_drawdown)) or (deep_drawdown and rs_label == "Lagging"):
         quality_grade = QUALITY_WEAK
         quality_badge = "🔴 Weak / Review"
@@ -949,6 +1019,15 @@ def evaluate_pass1_quality(
     ):
         quality_grade = QUALITY_STRONG
         quality_badge = "🟢 Strong"
+    elif (
+        not below_200
+        and deep_drawdown
+        and is_recovering_above_mas
+        and (quant_score is not None and quant_score > QUANT_BUY_THRESHOLD)
+        and rs_label == "Outperforming"
+    ):
+        quality_grade = QUALITY_STRONG
+        quality_badge = "🟢 Strong (Recovering)"
     else:
         quality_grade = QUALITY_NEUTRAL
         quality_badge = "🟡 Neutral / Watch"
@@ -983,6 +1062,142 @@ def evaluate_pass1_quality(
     )
 
 
+def evaluate_thesis_decision_state(
+    thesis_status: Optional[str],
+    thesis_guardrail_price: Optional[float],
+    thesis_decided_at: Optional[datetime],
+    live_price: Optional[float],
+    quant_rating_result: Optional[QuantRatingResult] = None,
+    has_active_review_trigger: bool = True,
+    as_of_utc: Optional[datetime] = None,
+    recheck_days: int = THESIS_RECHECK_DAYS,
+) -> UserThesisDecision:
+    """
+    Resolve a user's Core Thesis Review decision ('INTACT' or 'EXIT_PLAN') against live market data.
+
+    Rules:
+    - Early Healing: If the stock no longer triggers any objective Thesis Review condition
+      and status was 'INTACT', return inactive/non-retriggered so the card smoothly returns
+      to Healthy Core Hold / Buy Zone.
+    - Guardrail Protection ('INTACT'): Re-triggers Thesis Review immediately if live price
+      breaks below `thesis_guardrail_price`, or fresh Quant Rating drops < CORE_MIN_QUANT_RATING.
+    - 45-Day Live Re-Evaluation: After `recheck_days`, retests live conditions from scratch —
+      only resurfaces Thesis Review if a review condition is STILL active.
+    """
+    clean_status = (thesis_status or "").strip().upper() or None
+    if clean_status not in (THESIS_INTACT, THESIS_EXIT_PLAN):
+        return UserThesisDecision(
+            status=None,
+            guardrail_price=None,
+            decided_at=None,
+            expires_at=None,
+            is_active=False,
+            is_retriggered=False,
+            retrigger_reason=None,
+            recheck_days=recheck_days,
+        )
+
+    now = ensure_utc(as_of_utc or datetime.now(timezone.utc))
+    decided = ensure_utc(thesis_decided_at) if thesis_decided_at is not None else None
+    expires = decided + timedelta(days=recheck_days) if decided is not None else None
+
+    # Early healing: stock fully recovered on its own while thesis was INTACT
+    if clean_status == THESIS_INTACT and not has_active_review_trigger:
+        return UserThesisDecision(
+            status=clean_status,
+            guardrail_price=thesis_guardrail_price,
+            decided_at=decided,
+            expires_at=expires,
+            is_active=False,
+            is_retriggered=False,
+            retrigger_reason=None,
+            recheck_days=recheck_days,
+        )
+
+    # Active guardrail checks for INTACT
+    if clean_status == THESIS_INTACT:
+        if (
+            live_price is not None
+            and live_price > 0
+            and thesis_guardrail_price is not None
+            and thesis_guardrail_price > 0
+            and live_price < thesis_guardrail_price
+        ):
+            return UserThesisDecision(
+                status=clean_status,
+                guardrail_price=thesis_guardrail_price,
+                decided_at=decided,
+                expires_at=expires,
+                is_active=False,
+                is_retriggered=True,
+                retrigger_reason=(
+                    f"Live price (${live_price:,.2f}) broke your confirmed guardrail floor "
+                    f"(${thesis_guardrail_price:,.2f}) — please re-verify your thesis."
+                ),
+                recheck_days=recheck_days,
+            )
+
+        if (
+            quant_rating_result is not None
+            and quant_rating_result.is_available
+            and quant_rating_result.quant_rating is not None
+            and quant_rating_result.quant_rating < CORE_MIN_QUANT_RATING
+        ):
+            return UserThesisDecision(
+                status=clean_status,
+                guardrail_price=thesis_guardrail_price,
+                decided_at=decided,
+                expires_at=expires,
+                is_active=False,
+                is_retriggered=True,
+                retrigger_reason=(
+                    f"Fresh Quant Rating dropped to {quant_rating_result.quant_rating:.2f} "
+                    f"(< {CORE_MIN_QUANT_RATING:.1f}) — please re-verify your thesis."
+                ),
+                recheck_days=recheck_days,
+            )
+
+    # 45-day timer re-evaluation: only resurface if review conditions are still active
+    if expires is None or now > expires:
+        if clean_status == THESIS_INTACT and has_active_review_trigger:
+            return UserThesisDecision(
+                status=clean_status,
+                guardrail_price=thesis_guardrail_price,
+                decided_at=decided,
+                expires_at=expires,
+                is_active=False,
+                is_retriggered=True,
+                retrigger_reason=(
+                    f"Confirmed 'Thesis Intact' {recheck_days}+ days ago and structural review "
+                    "conditions are still active — please re-verify."
+                ),
+                recheck_days=recheck_days,
+            )
+        # For EXIT_PLAN past expiry, keep active only if review still applies or let user clear manually
+        if clean_status == THESIS_EXIT_PLAN and not has_active_review_trigger:
+            return UserThesisDecision(
+                status=clean_status,
+                guardrail_price=thesis_guardrail_price,
+                decided_at=decided,
+                expires_at=expires,
+                is_active=False,
+                is_retriggered=False,
+                retrigger_reason=None,
+                recheck_days=recheck_days,
+            )
+
+    return UserThesisDecision(
+        status=clean_status,
+        guardrail_price=thesis_guardrail_price,
+        decided_at=decided,
+        expires_at=expires,
+        is_active=True,
+        is_retriggered=False,
+        retrigger_reason=None,
+        recheck_days=recheck_days,
+    )
+
+
 def evaluate_pass2_technicals(
     symbol: str,
     live_price: Optional[float],
@@ -991,7 +1206,8 @@ def evaluate_pass2_technicals(
 ) -> Pass2TechnicalResult:
     """
     Pass 2 (Zero Cost Basis): Classify Price Action Posture & Explicit Structural Price Zones,
-    including a concrete dollar `bounce_target_price` strictly above `live_price`.
+    including present-tense Guardrail Floors (< live_price), Bracketed Recovery Add Zones
+    (Pullback Add < live_price + Confirmation Add > live_price), and concrete bounce targets.
     """
     sym = (symbol or "").strip().upper()
     bounce_price, bounce_label = compute_bounce_target(live_price, technicals)
@@ -1011,24 +1227,34 @@ def evaluate_pass2_technicals(
             trim_zone_start=None,
             trim_zone_label="Unavailable",
             forward_add_note="Add guidance paused until verified live price and daily history are available.",
+            confirm_add_price=None,
+            confirm_add_label="—",
         )
+
+    confirm_add_price: Optional[float] = None
+    confirm_add_label: str = "—"
 
     if bucket == BUCKET_MOMENTUM:
         buy_low: Optional[float] = None
         buy_high: Optional[float] = None
         buy_label = "Unavailable"
-        if technicals.sma_50 is not None and technicals.ema_20 is not None and technicals.sma_50 < technicals.ema_20:
+        if (
+            technicals.sma_50 is not None
+            and technicals.ema_20 is not None
+            and technicals.sma_50 < technicals.ema_20
+            and technicals.sma_50 <= live_price
+        ):
             buy_low = technicals.sma_50
-            buy_high = technicals.ema_20
+            buy_high = min(technicals.ema_20, live_price)
             buy_label = "50 SMA – 20 EMA"
-        elif technicals.sma_50 is not None:
-            buy_low = technicals.sma_50 * 0.96
-            buy_high = technicals.sma_50
-            buy_label = "Near 50-Day SMA"
-        elif technicals.ema_20 is not None:
+        elif technicals.ema_20 is not None and technicals.ema_20 <= live_price:
             buy_low = technicals.ema_20 * 0.96
             buy_high = technicals.ema_20
             buy_label = "Near 20-Day EMA"
+        elif technicals.sma_50 is not None and technicals.sma_50 <= live_price:
+            buy_low = technicals.sma_50 * 0.96
+            buy_high = technicals.sma_50
+            buy_label = "Near 50-Day SMA"
 
         floor_candidates: List[Tuple[float, str]] = []
         if technicals.low_10 is not None and technicals.atr_14 is not None and technicals.atr_14 > 0:
@@ -1056,7 +1282,7 @@ def evaluate_pass2_technicals(
         )
         trim_label = f"+{CORE_TRIM_STRETCH_PCT:.0f}% above 50 SMA" if trim_start is not None else "Unavailable"
     else:
-        cz = _compute_core_zones(technicals)
+        cz = _compute_core_zones(technicals, live_price=live_price)
         buy_low = cz.buy_zone_low
         buy_high = cz.buy_zone_high
         buy_label = cz.buy_zone_label
@@ -1064,11 +1290,37 @@ def evaluate_pass2_technicals(
         structural_floor_label = cz.review_floor_label
         trim_start = cz.trim_zone_start
         trim_label = cz.trim_zone_label
+        confirm_add_price = cz.confirm_add_price
+        confirm_add_label = cz.confirm_add_label
 
     buy_range_str = (
         f"${buy_low:,.2f}–${buy_high:,.2f}"
         if buy_low is not None and buy_high is not None
         else "N/A"
+    )
+    confirm_str = (
+        f"${confirm_add_price:,.2f} ({confirm_add_label})"
+        if confirm_add_price is not None
+        else None
+    )
+
+    is_early_recovery = bool(
+        not technicals.is_falling_knife
+        and technicals.ema_20 is not None
+        and live_price > technicals.ema_20
+        and (
+            (technicals.sma_50_slope_pct is not None and technicals.sma_50_slope_pct <= 0.0)
+            or (
+                technicals.sma_50 is not None
+                and technicals.sma_100 is not None
+                and technicals.sma_100 > technicals.sma_50
+            )
+            or (
+                technicals.high_52 is not None
+                and technicals.high_52 > 0
+                and ((technicals.high_52 - live_price) / technicals.high_52) * 100.0 >= 15.0
+            )
+        )
     )
 
     # Classify Pass 2 Posture
@@ -1076,7 +1328,8 @@ def evaluate_pass2_technicals(
         posture = POSTURE_FALLING_KNIFE
         posture_badge = "🔪 Falling Knife"
         forward_add_note = (
-            "Do not catch a falling knife — wait for RSI > 30 and the 50-Day SMA to stabilize before adding."
+            "Active freefall below 20 EMA & 50 SMA — hands off for now. Wait for price to stabilize "
+            "and reclaim the 20-Day EMA before adding."
         )
     elif (
         trim_start is not None
@@ -1089,6 +1342,20 @@ def evaluate_pass2_technicals(
         forward_add_note = (
             f"Extended — do not chase here. Wait for a pullback into the Buy Zone ({buy_range_str})."
         )
+    elif is_early_recovery:
+        posture = POSTURE_RECOVERY
+        posture_badge = "🔄 Early Recovery"
+        if confirm_str and buy_low is not None and buy_high is not None:
+            forward_add_note = (
+                f"Bracketed Recovery Add — ⬇️ Pullback Add: {buy_range_str} ({buy_label}) if it retests support; "
+                f"⬆️ Confirmation Add: above {confirm_str} if recovery momentum continues without pulling back."
+            )
+        elif confirm_str:
+            forward_add_note = (
+                f"Early recovery underway — watch for ⬆️ Confirmation Add above {confirm_str}."
+            )
+        else:
+            forward_add_note = f"Early recovery underway — Pullback Add zone near {buy_range_str}."
     elif (
         buy_low is not None
         and buy_high is not None
@@ -1104,9 +1371,15 @@ def evaluate_pass2_technicals(
     elif technicals.sma_50 is not None and live_price < technicals.sma_50:
         posture = POSTURE_WEAK
         posture_badge = "📉 Below 50-Day SMA"
-        forward_add_note = (
-            f"Below 50-Day SMA (${technicals.sma_50:,.2f}) — wait for price to stabilize or reclaim 50 SMA before adding."
-        )
+        if confirm_str:
+            forward_add_note = (
+                f"Below 50-Day SMA (${technicals.sma_50:,.2f}) — wait for stabilization near {buy_range_str} "
+                f"or ⬆️ Confirmation Add above {confirm_str}."
+            )
+        else:
+            forward_add_note = (
+                f"Below 50-Day SMA (${technicals.sma_50:,.2f}) — wait for price to stabilize or reclaim 50 SMA before adding."
+            )
     else:
         posture = POSTURE_UPTREND
         posture_badge = "📈 Uptrend Hold"
@@ -1133,6 +1406,8 @@ def evaluate_pass2_technicals(
         trim_zone_start=trim_start,
         trim_zone_label=trim_label,
         forward_add_note=forward_add_note,
+        confirm_add_price=confirm_add_price,
+        confirm_add_label=confirm_add_label,
     )
 
 
@@ -1140,51 +1415,184 @@ def evaluate_pass2_technicals(
 # Pure Core Zone & Action Plan Evaluator
 # ---------------------------------------------------------------------------
 
-def _compute_core_zones(tech: StockTechnicals) -> PriceZones:
-    """Compute Review Floor, 2-Tranche Buy Zone, and optional Trim Zone for a Core stock."""
-    # 1. Review Floor: nearer (higher) of 200 SMA or -20% off 52W High
-    floor_200 = tech.sma_200
-    floor_drawdown = (
-        tech.high_52 * (1.0 - CORE_REVIEW_DRAWDOWN_PCT / 100.0)
-        if tech.high_52 is not None
-        else None
-    )
+def _compute_core_zones(
+    tech: StockTechnicals,
+    live_price: Optional[float] = None,
+) -> PriceZones:
+    """
+    Compute present-tense Guardrail Floor, Pullback Buy Zone, Bracketed Recovery Confirmation
+    Add level, and optional Overextended Trim Zone for a Core stock.
 
-    if floor_200 is not None and floor_drawdown is not None:
-        if floor_200 >= floor_drawdown:
-            review_floor = floor_200
+    Hard Invariant: Whenever `live_price > 0`, `review_floor` is ALWAYS strictly below
+    `live_price` and `buy_zone_low` is NEVER above `live_price`.
+    """
+    ref_price = live_price if (live_price is not None and live_price > 0) else None
+
+    # 1. Present-Tense Review / Guardrail Floor (ALWAYS strictly below live_price when known)
+    review_floor: Optional[float] = None
+    review_floor_label = "Unavailable"
+
+    if ref_price is not None:
+        max_safe_floor = ref_price * 0.985  # Must be at least 1.5% below current price
+
+        # Primary: 200-Day SMA when strictly below price and within 25%
+        if (
+            tech.sma_200 is not None
+            and 0 < tech.sma_200 < max_safe_floor
+            and ((ref_price - tech.sma_200) / ref_price) <= 0.25
+        ):
+            review_floor = tech.sma_200
             review_floor_label = "200-Day SMA"
         else:
-            review_floor = floor_drawdown
-            review_floor_label = "-20% off 52W High"
-    elif floor_200 is not None:
-        review_floor = floor_200
-        review_floor_label = "200-Day SMA"
-    elif floor_drawdown is not None:
-        review_floor = floor_drawdown
-        review_floor_label = "-20% off 52W High"
-    else:
-        review_floor = None
-        review_floor_label = "Unavailable"
+            candidates: List[Tuple[float, str]] = []
+            if tech.sma_50 is not None and tech.atr_14 is not None and tech.atr_14 > 0:
+                val = tech.sma_50 - tech.atr_14
+                if 0 < val < max_safe_floor:
+                    candidates.append((val, "50 SMA − 1×ATR"))
+            if tech.ema_20 is not None and tech.atr_14 is not None and tech.atr_14 > 0:
+                val = tech.ema_20 - tech.atr_14
+                if 0 < val < max_safe_floor:
+                    candidates.append((val, "20 EMA − 1×ATR"))
+            if tech.low_10 is not None:
+                val = (
+                    tech.low_10 - 0.5 * tech.atr_14
+                    if (tech.atr_14 is not None and tech.atr_14 > 0)
+                    else tech.low_10
+                )
+                if 0 < val < max_safe_floor:
+                    lbl = "10-Day Low − 0.5×ATR" if (tech.atr_14 is not None and tech.atr_14 > 0) else "10-Day Swing Low"
+                    candidates.append((val, lbl))
+            if tech.sma_200 is not None and 0 < tech.sma_200 < max_safe_floor:
+                candidates.append((tech.sma_200, "200-Day SMA"))
 
-    # 2. Buy Zone (2-Tranche Scale-In Range):
-    # Primary: 100 SMA to 50 SMA when 100 SMA < 50 SMA (classic uptrend dip zone)
+            if candidates:
+                # Prefer nearest meaningful structural support within 25% below live price
+                near_candidates = [c for c in candidates if ((ref_price - c[0]) / ref_price) <= 0.25]
+                chosen = max(near_candidates or candidates, key=lambda x: x[0])
+                review_floor, review_floor_label = chosen
+            else:
+                atr_drop = (2.0 * tech.atr_14) if (tech.atr_14 is not None and tech.atr_14 > 0) else 0.0
+                pct_drop = ref_price * 0.10
+                drop = min(max(atr_drop, pct_drop), ref_price * 0.20)
+                review_floor = ref_price - drop
+                review_floor_label = f"-{(drop / ref_price) * 100.0:.1f}% Present-Tense Guardrail"
+    else:
+        floor_200 = tech.sma_200
+        floor_drawdown = (
+            tech.high_52 * (1.0 - CORE_REVIEW_DRAWDOWN_PCT / 100.0)
+            if tech.high_52 is not None
+            else None
+        )
+        if floor_200 is not None and floor_drawdown is not None:
+            if floor_200 >= floor_drawdown:
+                review_floor, review_floor_label = floor_200, "200-Day SMA"
+            else:
+                review_floor, review_floor_label = floor_drawdown, "-20% off 52W High"
+        elif floor_200 is not None:
+            review_floor, review_floor_label = floor_200, "200-Day SMA"
+        elif floor_drawdown is not None:
+            review_floor, review_floor_label = floor_drawdown, "-20% off 52W High"
+
+    # 2. Buy Zone (Pullback Add <= live_price) & Optional Bracketed Confirmation Add (> live_price)
     buy_low: Optional[float] = None
     buy_high: Optional[float] = None
     buy_label = "Unavailable"
+    confirm_add_price: Optional[float] = None
+    confirm_add_label = "—"
 
-    if tech.sma_50 is not None and tech.sma_100 is not None and tech.sma_100 < tech.sma_50:
-        buy_low = tech.sma_100
-        buy_high = tech.sma_50
-        buy_label = "100 SMA – 50 SMA"
-    elif tech.high_52 is not None:
-        buy_low = tech.high_52 * CORE_DIP_LOWER_MULT
-        buy_high = tech.high_52 * CORE_DIP_UPPER_MULT
-        buy_label = "-15% to -10% off 52W High"
-    elif tech.sma_50 is not None:
-        buy_low = tech.sma_50 * 0.95
-        buy_high = tech.sma_50
-        buy_label = "-5% to 50 SMA"
+    is_recovery_mode = bool(
+        ref_price is not None
+        and not tech.is_falling_knife
+        and tech.ema_20 is not None
+        and ref_price > tech.ema_20
+        and (
+            (tech.sma_50_slope_pct is not None and tech.sma_50_slope_pct <= 0.0)
+            or (tech.sma_50 is not None and tech.sma_100 is not None and tech.sma_100 > tech.sma_50)
+            or (
+                tech.high_52 is not None
+                and tech.high_52 > 0
+                and ((tech.high_52 - ref_price) / tech.high_52) * 100.0 >= 15.0
+            )
+        )
+    )
+
+    if is_recovery_mode and ref_price is not None:
+        # Pullback Add (strictly <= ref_price)
+        if tech.ema_20 is not None and tech.sma_50 is not None and tech.ema_20 < ref_price and tech.sma_50 <= ref_price:
+            buy_low = min(tech.ema_20, tech.sma_50)
+            buy_high = max(tech.ema_20, tech.sma_50)
+            buy_label = "20 EMA – 50 SMA Pullback"
+        elif tech.ema_20 is not None and tech.ema_20 < ref_price:
+            low_cand = (
+                tech.low_10
+                if (tech.low_10 is not None and 0 < tech.low_10 < tech.ema_20)
+                else tech.ema_20 * 0.96
+            )
+            buy_low = min(low_cand, tech.ema_20 * 0.97)
+            buy_high = tech.ema_20
+            buy_label = "Near 20-Day EMA Pullback"
+        else:
+            buy_low = ref_price * 0.92
+            buy_high = ref_price * 0.97
+            buy_label = "-8% to -3% Pullback"
+
+        # Confirmation Add (strictly > ref_price)
+        min_conf = ref_price * 1.015
+        max_conf = ref_price * 1.18
+        conf_candidates: List[Tuple[float, str]] = []
+        if tech.sma_50 is not None and min_conf <= tech.sma_50 * 1.01 <= max_conf:
+            conf_candidates.append((tech.sma_50 * 1.01, "Reclaim 50-Day SMA + 1%"))
+        if tech.sma_100 is not None and min_conf <= tech.sma_100 * 1.01 <= max_conf:
+            conf_candidates.append((tech.sma_100 * 1.01, "Clear 100-Day SMA + 1%"))
+        if tech.high_20 is not None and min_conf <= tech.high_20 * 1.01 <= max_conf:
+            conf_candidates.append((tech.high_20 * 1.01, "20-Day Recovery High + 1%"))
+
+        if conf_candidates:
+            confirm_add_price, confirm_add_label = min(conf_candidates, key=lambda x: x[0])
+        elif tech.atr_14 is not None and tech.atr_14 > 0:
+            confirm_add_price = ref_price + tech.atr_14
+            confirm_add_label = "Breakout Continuation (+1×ATR)"
+        else:
+            confirm_add_price = ref_price * 1.03
+            confirm_add_label = "Recovery Continuation (+3%)"
+    else:
+        # Classic uptrend or below-MA Buy Zone (never placed above ref_price)
+        if (
+            tech.sma_50 is not None
+            and tech.sma_100 is not None
+            and tech.sma_100 < tech.sma_50
+            and (ref_price is None or tech.sma_100 <= ref_price)
+        ):
+            buy_low = tech.sma_100
+            buy_high = tech.sma_50 if (ref_price is None or tech.sma_50 <= ref_price * 1.05) else ref_price
+            buy_label = "100 SMA – 50 SMA"
+        elif tech.sma_50 is not None and (ref_price is None or tech.sma_50 <= ref_price * 1.02):
+            buy_low = tech.sma_50 * 0.95
+            buy_high = tech.sma_50
+            buy_label = "-5% to 50 SMA"
+        elif ref_price is not None:
+            # Stock is below 50 SMA — anchor pullback support strictly below ref_price
+            # and expose reclaiming 50 SMA / 20 EMA as Confirmation Add!
+            if review_floor is not None and review_floor < ref_price:
+                buy_low = review_floor
+                buy_high = max(review_floor * 1.01, ref_price * 0.97)
+                buy_label = f"Support near {review_floor_label}"
+            else:
+                buy_low = ref_price * 0.92
+                buy_high = ref_price * 0.97
+                buy_label = "-8% to -3% Support"
+
+            if not tech.is_falling_knife:
+                if tech.sma_50 is not None and tech.sma_50 > ref_price * 1.01:
+                    confirm_add_price = tech.sma_50 * 1.01
+                    confirm_add_label = "Reclaim 50-Day SMA + 1%"
+                elif tech.ema_20 is not None and tech.ema_20 > ref_price * 1.01:
+                    confirm_add_price = tech.ema_20 * 1.01
+                    confirm_add_label = "Reclaim 20-Day EMA + 1%"
+        elif tech.high_52 is not None:
+            buy_low = tech.high_52 * CORE_DIP_LOWER_MULT
+            buy_high = tech.high_52 * CORE_DIP_UPPER_MULT
+            buy_label = "-15% to -10% off 52W High"
 
     # 3. Optional Overextended Trim Zone (+25% above 50 SMA)
     trim_start: Optional[float] = None
@@ -1201,6 +1609,8 @@ def _compute_core_zones(tech: StockTechnicals) -> PriceZones:
         buy_zone_label=buy_label,
         trim_zone_start=trim_start,
         trim_zone_label=trim_label,
+        confirm_add_price=confirm_add_price,
+        confirm_add_label=confirm_add_label,
     )
 
 
@@ -1209,10 +1619,17 @@ def evaluate_core_position(
     live_price: Optional[float],
     technicals: Optional[StockTechnicals],
     quant_rating_result: Optional[QuantRatingResult] = None,
+    thesis_status: Optional[str] = None,
+    thesis_guardrail_price: Optional[float] = None,
+    thesis_decided_at: Optional[datetime] = None,
+    as_of_utc: Optional[datetime] = None,
 ) -> CoreEvaluation:
     """
     Evaluate a Core holding (long leash) into a present-tense Position Plan
     and Forward-Looking Add Note. Strictly fail-closed if live price is missing.
+
+    Respects explicit user Thesis Review decisions ('INTACT' with auto re-trigger
+    guardrail floor & 45-day live re-evaluation, or 'EXIT_PLAN' with orderly trim).
     """
     sym = (symbol or "").strip().upper()
     empty_zones = PriceZones(None, "Unavailable", None, None, "Unavailable", None, "Unavailable")
@@ -1241,7 +1658,7 @@ def evaluate_core_position(
             zones=empty_zones,
         )
 
-    zones = _compute_core_zones(technicals)
+    zones = _compute_core_zones(technicals, live_price=live_price)
 
     # Check long-leash Thesis Review triggers
     review_reasons: List[str] = []
@@ -1263,27 +1680,133 @@ def evaluate_core_position(
             f"fresh Quant Rating dropped to {quant_rating_result.quant_rating:.2f} (< {CORE_MIN_QUANT_RATING:.1f})"
         )
 
+    has_review_trigger = bool(review_reasons)
+    thesis_decision = evaluate_thesis_decision_state(
+        thesis_status=thesis_status,
+        thesis_guardrail_price=thesis_guardrail_price,
+        thesis_decided_at=thesis_decided_at,
+        live_price=live_price,
+        quant_rating_result=quant_rating_result,
+        has_active_review_trigger=has_review_trigger,
+        as_of_utc=as_of_utc,
+    )
+
     buy_range_str = (
         f"${zones.buy_zone_low:,.2f}–${zones.buy_zone_high:,.2f}"
         if zones.buy_zone_low is not None and zones.buy_zone_high is not None
         else "N/A"
     )
     floor_str = f"${zones.review_floor:,.2f}" if zones.review_floor is not None else "N/A"
+    confirm_str = (
+        f"${zones.confirm_add_price:,.2f} ({zones.confirm_add_label})"
+        if zones.confirm_add_price is not None
+        else None
+    )
+
+    # 0. Explicit User EXIT_PLAN Decision (Orderly Trim / Exit Playbook)
+    if thesis_decision.is_active and thesis_decision.status == THESIS_EXIT_PLAN:
+        bounce_price, bounce_label = compute_bounce_target(live_price, technicals)
+        bounce_str = f"${bounce_price:,.2f} ({bounce_label})" if bounce_price is not None else "overhead resistance"
+        # Tighter present-tense protective stop for an exit plan (20 EMA / 10-Day Low / guardrail)
+        exit_stop_candidates: List[Tuple[float, str]] = []
+        if technicals.low_10 is not None and 0 < technicals.low_10 < live_price * 0.99:
+            exit_stop_candidates.append((technicals.low_10, "10-Day Swing Low"))
+        if technicals.ema_20 is not None and 0 < technicals.ema_20 < live_price * 0.99:
+            exit_stop_candidates.append((technicals.ema_20, "20-Day EMA"))
+        if zones.review_floor is not None and zones.review_floor < live_price:
+            exit_stop_candidates.append((zones.review_floor, zones.review_floor_label))
+        if exit_stop_candidates:
+            exit_stop, exit_stop_lbl = max(exit_stop_candidates, key=lambda x: x[0])
+        else:
+            exit_stop = live_price * 0.94
+            exit_stop_lbl = "-6.0% Exit Stop"
+        return CoreEvaluation(
+            symbol=sym,
+            priority=PRIORITY_URGENT,
+            status_badge="✂️ Exit / Trim Plan",
+            rule_name="CORE_THESIS_EXIT_PLAN",
+            trigger_price=exit_stop,
+            position_plan=(
+                f"Thesis Weakened (Exit Plan active). Target trimming 50% on strength above {bounce_str}, "
+                f"and protect remaining shares with a firm GTC stop below ${exit_stop:,.2f} ({exit_stop_lbl})."
+            ),
+            forward_add_note="Do not add capital — Exit / Trim Plan is active until you complete the exit or change your decision.",
+            zones=zones,
+            review_reasons=tuple(review_reasons),
+            thesis_decision=thesis_decision,
+            has_review_trigger=has_review_trigger,
+        )
+
+    # 0b. Explicit User INTACT Decision (Confirmed Recovery Plan with Active Guardrail Floor)
+    if thesis_decision.is_active and thesis_decision.status == THESIS_INTACT and has_review_trigger:
+        eff_guardrail = (
+            thesis_decision.guardrail_price
+            if (thesis_decision.guardrail_price is not None and thesis_decision.guardrail_price > 0)
+            else zones.review_floor
+        )
+        guardrail_str = f"${eff_guardrail:,.2f}" if eff_guardrail is not None else floor_str
+        exp_txt = (
+            f" (auto-rechecks {thesis_decision.expires_at.strftime('%b %d')})"
+            if thesis_decision.expires_at is not None
+            else ""
+        )
+        if confirm_str and zones.buy_zone_low is not None and zones.buy_zone_high is not None:
+            add_note = (
+                f"Bracketed Recovery Add — ⬇️ Pullback Add: {buy_range_str} ({zones.buy_zone_label}); "
+                f"⬆️ Confirmation Add: above {confirm_str} if recovery continues without pulling back."
+            )
+        elif confirm_str:
+            add_note = f"Recovery Add — watch for ⬆️ Confirmation Add above {confirm_str}."
+        else:
+            add_note = f"Recovery Add — look for pullback support near {buy_range_str}."
+
+        in_buy = (
+            zones.buy_zone_low is not None
+            and zones.buy_zone_high is not None
+            and zones.buy_zone_low <= live_price <= zones.buy_zone_high
+        )
+        return CoreEvaluation(
+            symbol=sym,
+            priority=PRIORITY_OPPORTUNITY if in_buy else PRIORITY_ON_TRACK,
+            status_badge="🛡️ Thesis Confirmed",
+            rule_name="CORE_THESIS_CONFIRMED",
+            trigger_price=eff_guardrail,
+            position_plan=(
+                f"Thesis Confirmed (Hold / Accumulate){exp_txt}. Guardrail floor active at {guardrail_str} — "
+                f"Thesis Review will auto-reopen if price breaks below {guardrail_str} or Quant drops < {CORE_MIN_QUANT_RATING:.1f}."
+            ),
+            forward_add_note=add_note,
+            zones=zones,
+            review_reasons=tuple(review_reasons),
+            thesis_decision=thesis_decision,
+            has_review_trigger=has_review_trigger,
+        )
 
     # 1. URGENT: Structural / Fundamental Thesis Review
     if review_reasons:
         reasons_text = "; ".join(review_reasons)
+        retrigger_prefix = (
+            f"Re-triggered: {thesis_decision.retrigger_reason} "
+            if thesis_decision.is_retriggered and thesis_decision.retrigger_reason
+            else ""
+        )
         pos_plan = (
-            f"Thesis Review triggered ({reasons_text}). Core holdings carry no blind sell stop — "
-            "verify fundamentals and decide whether to hold, trim 25–50% on strength, or move to Momentum."
+            f"{retrigger_prefix}Thesis Review triggered ({reasons_text}). Core holdings carry no blind sell stop — "
+            f"confirm whether your thesis is Intact (locks guardrail at {floor_str} — {zones.review_floor_label}), "
+            "switch to an Exit / Trim Plan, or move to Momentum."
         )
         if technicals.is_falling_knife:
             add_note = (
-                "🔪 Falling Knife active — pause adding new shares until RSI > 30 and the 50-Day SMA flattens."
+                "🔪 Falling Knife active — pause adding new shares until price stabilizes and reclaims the 20-Day EMA."
+            )
+        elif confirm_str:
+            add_note = (
+                f"Confirm your thesis first. If Intact, bracketed levels ready: ⬇️ Pullback {buy_range_str} "
+                f"or ⬆️ Confirmation above {confirm_str}."
             )
         else:
             add_note = (
-                f"Pause adding until you confirm the long-term thesis is intact (Buy Zone ref: {buy_range_str})."
+                f"Pause adding until you confirm the long-term thesis is intact (Pullback support ref: {buy_range_str})."
             )
         return CoreEvaluation(
             symbol=sym,
@@ -1295,9 +1818,11 @@ def evaluate_core_position(
             forward_add_note=add_note,
             zones=zones,
             review_reasons=tuple(review_reasons),
+            thesis_decision=thesis_decision,
+            has_review_trigger=True,
         )
 
-    # 2. URGENT: Falling Knife (steep active decline, even above 200 SMA)
+    # 2. URGENT: Falling Knife (present-tense steep decline below 20 EMA & 50 SMA)
     if technicals.is_falling_knife:
         slope_str = f"{technicals.sma_50_slope_pct:+.1f}%" if technicals.sma_50_slope_pct is not None else "negative"
         rsi_str = f"{technicals.rsi_14:.0f}" if technicals.rsi_14 is not None else "low"
@@ -1308,11 +1833,13 @@ def evaluate_core_position(
             rule_name="CORE_FALLING_KNIFE",
             trigger_price=zones.review_floor,
             position_plan=(
-                f"Steep short-term decline (50 SMA slope {slope_str}, RSI {rsi_str}). "
-                f"Hold Core leash and set a Thesis Review alert at {floor_str} ({zones.review_floor_label})."
+                f"Active freefall below 20 EMA & 50 SMA (50 SMA slope {slope_str}, RSI {rsi_str}). "
+                f"Hands off for now — hold Core leash and set a Guardrail Floor alert at {floor_str} ({zones.review_floor_label})."
             ),
-            forward_add_note="Do not catch a falling knife — wait for RSI > 30 and the 50-Day SMA to stabilize before adding.",
+            forward_add_note="Do not catch a falling knife — wait for price to stabilize and reclaim the 20-Day EMA before adding.",
             zones=zones,
+            thesis_decision=thesis_decision,
+            has_review_trigger=False,
         )
 
     # 3. OPPORTUNITY: Overextended Optional Partial Trim
@@ -1336,6 +1863,8 @@ def evaluate_core_position(
             ),
             forward_add_note=f"Extended — do not chase here. Wait for a pullback into the Buy Zone ({buy_range_str}).",
             zones=zones,
+            thesis_decision=thesis_decision,
+            has_review_trigger=has_review_trigger,
         )
 
     # 4. OPPORTUNITY: Inside Buy Zone (2-Tranche Scale-In Window)
@@ -1359,6 +1888,8 @@ def evaluate_core_position(
                 f"50% near current level and 50% near ${zones.buy_zone_low:,.2f}."
             ),
             zones=zones,
+            thesis_decision=thesis_decision,
+            has_review_trigger=has_review_trigger,
         )
 
     # 5. ON TRACK: Healthy Core Hold (Above or slightly below Buy Zone without review flags)
@@ -1386,11 +1917,13 @@ def evaluate_core_position(
         rule_name="CORE_HEALTHY_HOLD",
         trigger_price=trigger_ref,
         position_plan=(
-            f"Core thesis & structure intact. Hold shares; keep a Review Floor alert at "
+            f"Core thesis & structure intact. Hold shares; keep a Guardrail Floor alert at "
             f"{floor_str} ({zones.review_floor_label})."
         ),
         forward_add_note=add_note,
         zones=zones,
+        thesis_decision=thesis_decision,
+        has_review_trigger=has_review_trigger,
     )
 
 
@@ -1849,6 +2382,10 @@ def evaluate_pass3_account_execution(
     quant_rating_result: Optional[QuantRatingResult] = None,
     market_regime: Optional[MarketRegimeSnapshot] = None,
     is_leveraged: bool = False,
+    thesis_status: Optional[str] = None,
+    thesis_guardrail_price: Optional[float] = None,
+    thesis_decided_at: Optional[datetime] = None,
+    as_of_utc: Optional[datetime] = None,
 ) -> AccountExecutionPlan:
     """
     Pass 3: Combine cost-basis-free Pass 1 (Quality & RS) + Pass 2 (Technicals & Zones)
@@ -1909,13 +2446,69 @@ def evaluate_pass3_account_execution(
             live_price=live_price,
             technicals=technicals,
             quant_rating_result=quant_rating_result,
+            thesis_status=thesis_status,
+            thesis_guardrail_price=thesis_guardrail_price,
+            thesis_decided_at=thesis_decided_at,
+            as_of_utc=as_of_utc,
         )
+        # Respect active user thesis decisions (CONFIRMED or EXIT_PLAN) directly
+        if core_eval.rule_name == "CORE_THESIS_CONFIRMED":
+            guard_str = f"${core_eval.trigger_price:,.2f}" if core_eval.trigger_price is not None else floor_str
+            summary = f"Thesis Confirmed · Guardrail Alert {guard_str}"
+            return AccountExecutionPlan(
+                account_id=account_pos.account_id,
+                account_number=account_pos.account_number,
+                tax_treatment=account_pos.tax_treatment,
+                quantity=account_pos.quantity,
+                avg_cost=account_pos.avg_cost,
+                basis=account_pos.basis,
+                gain_pct=gain_pct,
+                priority=core_eval.priority,
+                status_badge=core_eval.status_badge,
+                rule_name=core_eval.rule_name,
+                order_type="GUARDRAIL ALERT",
+                trigger_price=core_eval.trigger_price,
+                bounce_target_price=pass2.bounce_target_price,
+                trailing_stop_pct=None,
+                trailing_stop_dollars=None,
+                recommended_order_summary=summary,
+                position_plan=f"{core_eval.position_plan}{rs_context}",
+            )
+
+        if core_eval.rule_name == "CORE_THESIS_EXIT_PLAN":
+            stop_str = f"${core_eval.trigger_price:,.2f}" if core_eval.trigger_price is not None else floor_str
+            summary = f"Exit Plan · Trim 50% {bounce_clause} · GTC Stop {stop_str}"
+            return AccountExecutionPlan(
+                account_id=account_pos.account_id,
+                account_number=account_pos.account_number,
+                tax_treatment=account_pos.tax_treatment,
+                quantity=account_pos.quantity,
+                avg_cost=account_pos.avg_cost,
+                basis=account_pos.basis,
+                gain_pct=gain_pct,
+                priority=PRIORITY_URGENT,
+                status_badge=core_eval.status_badge,
+                rule_name=core_eval.rule_name,
+                order_type="EXIT / TRIM PLAN",
+                trigger_price=core_eval.trigger_price,
+                bounce_target_price=pass2.bounce_target_price,
+                trailing_stop_pct=None,
+                trailing_stop_dollars=None,
+                recommended_order_summary=summary,
+                position_plan=f"{core_eval.position_plan}{rs_context}",
+            )
+
         if core_eval.rule_name == "CORE_THESIS_REVIEW" or pass1.quality_grade == QUALITY_WEAK:
-            reasons_text = "; ".join(pass1.reasons or core_eval.review_reasons) or "objective quality weakened"
-            summary = f"Thesis Review · Trim bounce {bounce_clause} · Floor {floor_str}"
+            reasons_text = "; ".join(core_eval.review_reasons or pass1.reasons) or "objective quality weakened"
+            summary = f"Thesis Review · Guardrail Floor {floor_str} · Trim bounce {bounce_clause}"
             plan = (
-                f"Thesis Review triggered ({reasons_text}). Core holdings carry no blind stop — "
-                f"verify fundamentals; if reducing, target a bounce {bounce_clause} or move to Momentum.{rs_context}"
+                f"{core_eval.position_plan}{rs_context}"
+                if core_eval.rule_name == "CORE_THESIS_REVIEW"
+                else (
+                    f"Thesis Review triggered ({reasons_text}). Core holdings carry no blind stop — "
+                    f"confirm Thesis Intact (guardrail {floor_str}), switch to Exit / Trim Plan {bounce_clause}, "
+                    f"or move to Momentum.{rs_context}"
+                )
             )
             return AccountExecutionPlan(
                 account_id=account_pos.account_id,
@@ -2155,20 +2748,29 @@ class PortfolioStrategyService:
                     has_conviction = existing.conviction_score is not None
                     if has_notes or has_conviction:
                         existing.category = BUCKET_UNASSIGNED
+                        existing.thesis_status = None
+                        existing.thesis_guardrail_price = None
+                        existing.thesis_decided_at = None
                     else:
                         self.session.delete(existing)
             else:
                 bind = self.session.get_bind()
                 dialect_name = bind.dialect.name if bind is not None else "postgresql"
                 insert_fn = sqlite_insert if dialect_name == "sqlite" else pg_insert
-                stmt = insert_fn(UserTickerSettings).values(
-                    user_id=user_id,
-                    symbol=sym,
-                    category=category,
-                )
+                values_dict: Dict[str, object] = {
+                    "user_id": user_id,
+                    "symbol": sym,
+                    "category": category,
+                }
+                stmt = insert_fn(UserTickerSettings).values(**values_dict)
+                update_cols: Dict[str, object] = {"category": stmt.excluded.category}
+                if category != BUCKET_CORE:
+                    update_cols["thesis_status"] = None
+                    update_cols["thesis_guardrail_price"] = None
+                    update_cols["thesis_decided_at"] = None
                 upsert_stmt = stmt.on_conflict_do_update(
                     index_elements=["user_id", "symbol"],
-                    set_={"category": stmt.excluded.category},
+                    set_=update_cols,
                 )
                 self.session.execute(upsert_stmt)
             self.session.commit()
@@ -2196,8 +2798,11 @@ class PortfolioStrategyService:
                         )
                     ).scalar_one_or_none()
                     if existing is not None:
-                        if existing.notes and existing.notes.strip():
+                        if (existing.notes and existing.notes.strip()) or existing.conviction_score is not None:
                             existing.category = BUCKET_UNASSIGNED
+                            existing.thesis_status = None
+                            existing.thesis_guardrail_price = None
+                            existing.thesis_decided_at = None
                         else:
                             self.session.delete(existing)
                 else:
@@ -2206,10 +2811,15 @@ class PortfolioStrategyService:
                         symbol=sym,
                         category=category,
                     )
+                    update_cols = {"category": stmt.excluded.category}
+                    if category != BUCKET_CORE:
+                        update_cols["thesis_status"] = None
+                        update_cols["thesis_guardrail_price"] = None
+                        update_cols["thesis_decided_at"] = None
                     self.session.execute(
                         stmt.on_conflict_do_update(
                             index_elements=["user_id", "symbol"],
-                            set_={"category": stmt.excluded.category},
+                            set_=update_cols,
                         )
                     )
                 updated += 1
@@ -2513,6 +3123,237 @@ class PortfolioStrategyService:
                 .values(is_active=False)
             )
             self.session.commit()
+        except Exception:
+            self.session.rollback()
+            raise
+
+    # ------------------------------------------------------------------
+    # Bulk Convictions & Core Thesis Review Decisions (Bundle A)
+    # ------------------------------------------------------------------
+
+    def bulk_set_user_convictions(
+        self,
+        user_id: int,
+        convictions: Dict[str, Optional[int]],
+        now_utc: Optional[datetime] = None,
+    ) -> int:
+        """
+        Atomically upsert or clear multiple `(symbol -> score | None)` convictions for `user_id`.
+        Passing `None` clears the conviction back to `NULL` ('Not Rated').
+        """
+        updated = 0
+        ts = ensure_utc(now_utc or datetime.now(timezone.utc))
+        try:
+            for raw_sym, score in convictions.items():
+                sym = (raw_sym or "").strip().upper()
+                if not sym:
+                    continue
+                if score is not None and score not in CONVICTION_LABELS:
+                    raise ValueError(f"Conviction score must be 1–5 or None (got {score} for {sym}).")
+
+                existing = self.session.execute(
+                    select(UserTickerSettings).where(
+                        UserTickerSettings.user_id == user_id,
+                        UserTickerSettings.symbol == sym,
+                    )
+                ).scalar_one_or_none()
+
+                if existing is not None:
+                    if (
+                        score is None
+                        and existing.category == BUCKET_UNASSIGNED
+                        and not (existing.notes and existing.notes.strip())
+                        and existing.thesis_status is None
+                    ):
+                        self.session.delete(existing)
+                    else:
+                        existing.conviction_score = score
+                        existing.conviction_updated_at = ts if score is not None else None
+                elif score is not None:
+                    self.session.add(
+                        UserTickerSettings(
+                            user_id=user_id,
+                            symbol=sym,
+                            category=BUCKET_UNASSIGNED,
+                            conviction_score=score,
+                            conviction_updated_at=ts,
+                        )
+                    )
+                updated += 1
+            self.session.commit()
+            return updated
+        except Exception:
+            self.session.rollback()
+            raise
+
+    def get_all_user_thesis_decisions(
+        self,
+        user_id: int,
+    ) -> Dict[str, Tuple[Optional[str], Optional[float], Optional[datetime]]]:
+        """Return `{UPPER_SYMBOL: (thesis_status, thesis_guardrail_price, thesis_decided_at)}`."""
+        rows = self.session.execute(
+            select(UserTickerSettings).where(
+                UserTickerSettings.user_id == user_id,
+                UserTickerSettings.thesis_status.is_not(None),
+            )
+        ).scalars().all()
+        return {
+            (r.symbol or "").strip().upper(): (
+                r.thesis_status,
+                r.thesis_guardrail_price,
+                r.thesis_decided_at,
+            )
+            for r in rows
+            if r.symbol
+        }
+
+    def set_user_thesis_decision(
+        self,
+        user_id: int,
+        symbol: str,
+        thesis_status: Optional[str],
+        guardrail_price: Optional[float] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> None:
+        """Persist or clear an explicit Core Thesis Review decision ('INTACT', 'EXIT_PLAN', or None)."""
+        sym = (symbol or "").strip().upper()
+        if not sym:
+            raise ValueError("Symbol cannot be empty.")
+        clean_status = (thesis_status or "").strip().upper() or None
+        if clean_status is not None and clean_status not in (THESIS_INTACT, THESIS_EXIT_PLAN):
+            raise ValueError(f"Unsupported thesis_status '{thesis_status}'.")
+
+        ts = ensure_utc(now_utc or datetime.now(timezone.utc)) if clean_status is not None else None
+        g_price = float(guardrail_price) if (clean_status == THESIS_INTACT and guardrail_price is not None and guardrail_price > 0) else None
+
+        try:
+            existing = self.session.execute(
+                select(UserTickerSettings).where(
+                    UserTickerSettings.user_id == user_id,
+                    UserTickerSettings.symbol == sym,
+                )
+            ).scalar_one_or_none()
+
+            if existing is not None:
+                if (
+                    clean_status is None
+                    and existing.category == BUCKET_UNASSIGNED
+                    and existing.conviction_score is None
+                    and not (existing.notes and existing.notes.strip())
+                ):
+                    self.session.delete(existing)
+                else:
+                    existing.thesis_status = clean_status
+                    existing.thesis_guardrail_price = g_price
+                    existing.thesis_decided_at = ts
+            elif clean_status is not None:
+                self.session.add(
+                    UserTickerSettings(
+                        user_id=user_id,
+                        symbol=sym,
+                        category=BUCKET_CORE,
+                        thesis_status=clean_status,
+                        thesis_guardrail_price=g_price,
+                        thesis_decided_at=ts,
+                    )
+                )
+            self.session.commit()
+        except Exception:
+            self.session.rollback()
+            raise
+
+    def clear_user_thesis_decision(self, user_id: int, symbol: str) -> None:
+        """Reset any saved Core Thesis Review decision for `(user_id, symbol)`."""
+        self.set_user_thesis_decision(user_id=user_id, symbol=symbol, thesis_status=None)
+
+    # ------------------------------------------------------------------
+    # After-Hours Gameplan Checklist CRUD (Per-User, Persisted in Postgres)
+    # ------------------------------------------------------------------
+
+    def get_active_gameplan_items(self, user_id: int) -> List[UserGameplanItems]:
+        """Return active (uncompleted) After-Hours Gameplan checklist items for `user_id`."""
+        stmt = (
+            select(UserGameplanItems)
+            .where(
+                UserGameplanItems.user_id == user_id,
+                UserGameplanItems.is_completed.is_(False),
+            )
+            .order_by(UserGameplanItems.sort_order.asc(), UserGameplanItems.created_at.asc(), UserGameplanItems.id.asc())
+        )
+        return list(self.session.execute(stmt).scalars().all())
+
+    def add_gameplan_item(
+        self,
+        user_id: int,
+        text: str,
+        symbol: Optional[str] = None,
+    ) -> UserGameplanItems:
+        """Append a new item to the user's After-Hours Gameplan checklist."""
+        clean_text = (text or "").strip()
+        if not clean_text:
+            raise ValueError("Gameplan item text cannot be empty.")
+        clean_sym = (symbol or "").strip().upper()[:20] or None
+
+        try:
+            existing_orders = self.session.execute(
+                select(UserGameplanItems.sort_order).where(
+                    UserGameplanItems.user_id == user_id,
+                    UserGameplanItems.is_completed.is_(False),
+                )
+            ).scalars().all()
+            next_order = (max(existing_orders) + 1) if existing_orders else 0
+
+            item = UserGameplanItems(
+                user_id=user_id,
+                text=clean_text,
+                symbol=clean_sym,
+                sort_order=next_order,
+                is_completed=False,
+            )
+            self.session.add(item)
+            self.session.commit()
+            self.session.refresh(item)
+            return item
+        except Exception:
+            self.session.rollback()
+            raise
+
+    def complete_gameplan_item(
+        self,
+        user_id: int,
+        item_id: int,
+        now_utc: Optional[datetime] = None,
+    ) -> bool:
+        """Mark a gameplan item completed (hiding it from the active checklist). Strictly scoped by `user_id`."""
+        ts = ensure_utc(now_utc or datetime.now(timezone.utc))
+        try:
+            item = self.session.execute(
+                select(UserGameplanItems).where(
+                    UserGameplanItems.id == item_id,
+                    UserGameplanItems.user_id == user_id,
+                )
+            ).scalar_one_or_none()
+            if item is None:
+                return False
+            item.is_completed = True
+            item.completed_at = ts
+            self.session.commit()
+            return True
+        except Exception:
+            self.session.rollback()
+            raise
+
+    def delete_gameplan_item(self, user_id: int, item_id: int) -> bool:
+        """Permanently delete a gameplan item strictly scoped by `user_id`."""
+        try:
+            res = self.session.execute(
+                delete(UserGameplanItems).where(
+                    UserGameplanItems.id == item_id,
+                    UserGameplanItems.user_id == user_id,
+                )
+            )
+            self.session.commit()
+            return bool(res.rowcount and res.rowcount > 0)
         except Exception:
             self.session.rollback()
             raise

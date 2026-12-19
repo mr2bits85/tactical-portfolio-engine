@@ -257,6 +257,7 @@ class TestTechnicalsAndCoreEvaluation(unittest.TestCase):
 
 class TestSegmentationAndAckPersistence(unittest.TestCase):
     def setUp(self):
+        from models import Users
         self.engine = create_engine("sqlite:///:memory:")
         Base.metadata.create_all(self.engine)
         self.Session = sessionmaker(bind=self.engine)
@@ -543,6 +544,202 @@ class TestPart2ThreePassAndMultiAccount(unittest.TestCase):
         self.assertEqual(infer_tax_treatment("401(k) Plan *9999"), TAX_DEFERRED)
         self.assertEqual(infer_tax_treatment("Individual - TOD *1111"), TAX_TAXABLE)
         self.assertEqual(infer_tax_treatment("Joint Brokerage"), TAX_TAXABLE)
+
+
+class TestBundleAStrategyFixesThesisAndGameplan(unittest.TestCase):
+    """Verify Bundle A: Early Recovery / Falling Knife fix, strict below-price floors,
+    bracketed recovery add zones, Core Thesis Decisions (45d live re-eval), bulk convictions,
+    and After-Hours Gameplan checklist persistence."""
+
+    def setUp(self):
+        from models import Users
+        self.engine = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(self.engine)
+        self.Session = sessionmaker(bind=self.engine)
+        self.session = self.Session()
+        self.user_a = Users(email="usera@test.local", role="admin")
+        self.user_b = Users(email="userb@test.local", role="user")
+        self.session.add_all([self.user_a, self.user_b])
+        self.session.commit()
+        self.svc = PortfolioStrategyService(self.session)
+
+    def tearDown(self):
+        self.session.close()
+        self.engine.dispose()
+
+    def test_v_recovery_amd_scenario_not_falling_knife_and_bracketed_adds(self):
+        from portfolio_strategy_service import MarketRegimeSnapshot, POSTURE_RECOVERY, QUALITY_STRONG
+
+        # Build a V-shaped recovery OHLCV series: sharp drop then strong rally above 20 EMA & 50 SMA
+        # while lagging 50-day SMA 10-day slope is still strongly negative (< -5%)
+        prices = [650.0] * 180 + [640.0 - i * 8.0 for i in range(30)] + [400.0 + i * 7.5 for i in range(16)]
+        df = _make_ohlc(np.array(prices, dtype=float))
+        live_p = float(prices[-1])
+        tech = compute_stock_technicals("AMD", df, live_price=live_p)
+        self.assertTrue(tech.is_available)
+        self.assertGreater(live_p, tech.ema_20)
+        self.assertGreater(live_p, tech.sma_50)
+        # Critical fix: NEVER call an active recovery above 20 EMA & 50 SMA a Falling Knife!
+        self.assertFalse(tech.is_falling_knife)
+        self.assertIn("Early Recovery", tech.trend_label)
+
+        # Pass 2 classifies as Early Recovery with strictly below-price Floor, Pullback Add <= live,
+        # and Confirmation Add > live!
+        p2 = evaluate_pass2_technicals("AMD", live_p, tech, bucket=BUCKET_CORE)
+        self.assertEqual(p2.posture, POSTURE_RECOVERY)
+        self.assertIsNotNone(p2.structural_floor)
+        self.assertLess(p2.structural_floor, live_p)
+        self.assertIsNotNone(p2.buy_zone_high)
+        self.assertLessEqual(p2.buy_zone_high, live_p)
+        self.assertIsNotNone(p2.confirm_add_price)
+        self.assertGreater(p2.confirm_add_price, live_p)
+
+        # Pass 1 recognizes Strong (Recovering) when above 200 SMA, Quant > 3.5, Outperforming SPY
+        amd_like = StockTechnicals(
+            symbol="AMD", bar_count=250, latest_bar_date="2026-12-18",
+            ema_20=458.05, sma_50=494.03, sma_50_slope_pct=-6.94,
+            sma_100=510.25, sma_200=452.35, high_52=658.52,
+            rsi_14=57.64, macd_line=-6.9, macd_signal=-18.11,
+            atr_14=22.0, adx_14=17.5, plus_di=31.2, minus_di=21.1,
+            is_falling_knife=False, trend_label="🔄 Early Recovery",
+            fetched_at=datetime.now(timezone.utc), is_available=True,
+            low_10=410.0, high_20=515.0, ret_20d_pct=4.83, ret_60d_pct=-5.0,
+        )
+        spy_regime = MarketRegimeSnapshot(
+            spy_price=600.0, spy_sma_50=590.0, spy_sma_200=560.0,
+            spy_ret_1d_pct=0.4, spy_ret_20d_pct=1.94, spy_ret_60d_pct=4.0,
+            spy_trend_label="🟢 Bullish", vix_level=16.0, vix_5d_change_pct=-5.0,
+            iwm_vs_spy_1d_pct=0.2, iwm_vs_spy_20d_pct=1.0, breadth_label="🟢 Broad",
+            fetched_at=datetime.now(timezone.utc), is_available=True,
+        )
+        q_buy = QuantRatingResult(
+            raw_symbol="AMD", matched_symbol="AMD", asset_class="STOCK",
+            name="AMD", quant_rating=4.99, sa_analyst_rating=4.0, wall_street_rating=4.2,
+            quant_ranking=10, uploaded_at=datetime.now(timezone.utc), is_stale=False, is_available=True,
+        )
+        p1 = evaluate_pass1_quality("AMD", 512.84, amd_like, quant_rating_result=q_buy, market_regime=spy_regime)
+        self.assertEqual(p1.quality_grade, QUALITY_STRONG)
+        self.assertIn("Recovering", p1.quality_badge)
+
+    def test_present_tense_guardrail_floor_always_strictly_below_live_price(self):
+        # Even deep below 200 SMA and -40% off 52W High, review_floor MUST be strictly < live_price
+        deep_dip = _make_tech(
+            symbol="DIP", ema_20=62.0, sma_50=70.0, sma_50_slope_pct=-3.0,
+            sma_100=80.0, sma_200=90.0, high_52=100.0, low_10=58.0, atr_14=3.0,
+            rsi_14=38.0, is_falling_knife=False,
+        )
+        ev = evaluate_core_position("DIP", live_price=60.0, technicals=deep_dip)
+        self.assertIsNotNone(ev.zones.review_floor)
+        self.assertLess(ev.zones.review_floor, 60.0)
+        if ev.zones.buy_zone_low is not None:
+            self.assertLessEqual(ev.zones.buy_zone_low, 60.0)
+
+    def test_core_thesis_decisions_guardrail_retrigger_and_45d_live_reeval(self):
+        from portfolio_strategy_service import THESIS_EXIT_PLAN, THESIS_INTACT
+
+        now = datetime(2026, 12, 19, 15, 0, tzinfo=timezone.utc)
+        tech_impaired = _make_tech(
+            symbol="AMD", ema_20=458.0, sma_50=494.0, sma_50_slope_pct=-6.0,
+            sma_100=510.0, sma_200=452.0, high_52=658.0, low_10=420.0, atr_14=20.0,
+            rsi_14=57.0, is_falling_knife=False,
+        )
+
+        # 1. Confirm Thesis Intact with guardrail $452.00 -> transitions to Thesis Confirmed
+        ev_confirmed = evaluate_core_position(
+            "AMD", live_price=512.0, technicals=tech_impaired,
+            thesis_status=THESIS_INTACT, thesis_guardrail_price=452.0,
+            thesis_decided_at=now - timedelta(days=5), as_of_utc=now,
+        )
+        self.assertEqual(ev_confirmed.rule_name, "CORE_THESIS_CONFIRMED")
+        self.assertEqual(ev_confirmed.status_badge, "🛡️ Thesis Confirmed")
+        self.assertAlmostEqual(ev_confirmed.trigger_price, 452.0, places=2)
+
+        # 2. Live price breaks guardrail floor ($445 < $452) -> auto-retriggers Thesis Review!
+        ev_broke = evaluate_core_position(
+            "AMD", live_price=445.0, technicals=tech_impaired,
+            thesis_status=THESIS_INTACT, thesis_guardrail_price=452.0,
+            thesis_decided_at=now - timedelta(days=5), as_of_utc=now,
+        )
+        self.assertEqual(ev_broke.rule_name, "CORE_THESIS_REVIEW")
+        self.assertTrue(ev_broke.thesis_decision.is_retriggered)
+        self.assertIn("452.00", ev_broke.thesis_decision.retrigger_reason)
+
+        # 3. 45+ days elapsed AND still impaired -> resurfaces Thesis Review
+        ev_expired_impaired = evaluate_core_position(
+            "AMD", live_price=512.0, technicals=tech_impaired,
+            thesis_status=THESIS_INTACT, thesis_guardrail_price=452.0,
+            thesis_decided_at=now - timedelta(days=46), as_of_utc=now,
+        )
+        self.assertEqual(ev_expired_impaired.rule_name, "CORE_THESIS_REVIEW")
+        self.assertTrue(ev_expired_impaired.thesis_decision.is_retriggered)
+
+        # 4. 45+ days elapsed BUT stock healed (<20% off 52W High, above 200 SMA) -> NO false alarm!
+        tech_healed = _make_tech(
+            symbol="AMD", ema_20=590.0, sma_50=560.0, sma_50_slope_pct=3.0,
+            sma_100=530.0, sma_200=480.0, high_52=658.0, low_10=570.0, atr_14=15.0,
+            rsi_14=60.0, is_falling_knife=False,
+        )
+        ev_healed = evaluate_core_position(
+            "AMD", live_price=600.0, technicals=tech_healed,
+            thesis_status=THESIS_INTACT, thesis_guardrail_price=452.0,
+            thesis_decided_at=now - timedelta(days=50), as_of_utc=now,
+        )
+        self.assertEqual(ev_healed.rule_name, "CORE_HEALTHY_HOLD")
+        self.assertFalse(ev_healed.thesis_decision.is_retriggered)
+
+        # 5. Thesis Exit Plan -> switches to orderly Exit / Trim Plan
+        ev_exit = evaluate_core_position(
+            "AMD", live_price=512.0, technicals=tech_impaired,
+            thesis_status=THESIS_EXIT_PLAN, thesis_guardrail_price=None,
+            thesis_decided_at=now - timedelta(days=1), as_of_utc=now,
+        )
+        self.assertEqual(ev_exit.rule_name, "CORE_THESIS_EXIT_PLAN")
+        self.assertEqual(ev_exit.status_badge, "✂️ Exit / Trim Plan")
+        self.assertLess(ev_exit.trigger_price, 512.0)
+
+    def test_bulk_convictions_thesis_persistence_and_gameplan_isolation(self):
+        from portfolio_strategy_service import THESIS_INTACT
+
+        # Bulk convictions (None = Not Rated, 1-5 = rated)
+        cnt = self.svc.bulk_set_user_convictions(self.user_a.id, {"AMD": 5, "NVDA": 4, "CSTM": None})
+        self.assertEqual(cnt, 3)
+        convs = self.svc.get_all_user_convictions(self.user_a.id)
+        self.assertEqual(convs["AMD"].score, 5)
+        self.assertEqual(convs["NVDA"].score, 4)
+        self.assertNotIn("CSTM", convs)
+
+        # Clear AMD back to Not Rated
+        self.svc.bulk_set_user_convictions(self.user_a.id, {"AMD": None})
+        convs2 = self.svc.get_all_user_convictions(self.user_a.id)
+        self.assertNotIn("AMD", convs2)
+
+        # Thesis decision persistence & clear when moved to Momentum
+        self.svc.set_user_category(self.user_a.id, "AMD", BUCKET_CORE)
+        self.svc.set_user_thesis_decision(self.user_a.id, "AMD", THESIS_INTACT, guardrail_price=452.35)
+        decisions = self.svc.get_all_user_thesis_decisions(self.user_a.id)
+        self.assertEqual(decisions["AMD"][0], THESIS_INTACT)
+        self.assertAlmostEqual(decisions["AMD"][1], 452.35, places=2)
+        self.assertEqual(self.svc.get_all_user_thesis_decisions(self.user_b.id), {})
+
+        self.svc.set_user_category(self.user_a.id, "AMD", BUCKET_MOMENTUM)
+        self.assertNotIn("AMD", self.svc.get_all_user_thesis_decisions(self.user_a.id))
+
+        # After-Hours Gameplan Checklist CRUD & strict user isolation
+        item_a1 = self.svc.add_gameplan_item(self.user_a.id, "Buy 25 AMD above $515 after 10 AM", symbol="amd")
+        item_a2 = self.svc.add_gameplan_item(self.user_a.id, "Check TQQQ ADX at noon")
+        item_b1 = self.svc.add_gameplan_item(self.user_b.id, "User B task", symbol="MSFT")
+
+        a_active = self.svc.get_active_gameplan_items(self.user_a.id)
+        self.assertEqual([i.id for i in a_active], [item_a1.id, item_a2.id])
+        self.assertEqual(a_active[0].symbol, "AMD")
+
+        # User B cannot complete User A's item
+        self.assertFalse(self.svc.complete_gameplan_item(self.user_b.id, item_a1.id))
+        # User A completes item_a1 -> disappears from active list
+        self.assertTrue(self.svc.complete_gameplan_item(self.user_a.id, item_a1.id))
+        self.assertEqual([i.id for i in self.svc.get_active_gameplan_items(self.user_a.id)], [item_a2.id])
+        # User B still has their item untouched
+        self.assertEqual([i.id for i in self.svc.get_active_gameplan_items(self.user_b.id)], [item_b1.id])
 
 
 if __name__ == "__main__":

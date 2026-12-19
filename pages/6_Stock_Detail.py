@@ -266,8 +266,8 @@ try:
         or (held_symbols[0] if held_symbols else "AMD")
     )
 
-    # Top Navigation & Symbol Search Bar
-    top_c1, top_c2, top_c3, top_c4 = st.columns([2.4, 1.5, 1.1, 1.1])
+    # Top Navigation & Symbol Search Bar (single source of truth — no conflicting holdings dropdown)
+    top_c1, top_c2, top_c3, top_c4, top_c5 = st.columns([2.4, 1.3, 0.9, 1.0, 1.2])
     with top_c1:
         st.title(f"🔎 Stock Detail: {initial_sym}")
         st.caption(
@@ -280,7 +280,7 @@ try:
             value=initial_sym,
             placeholder="e.g., AMD, AVGO, SPY",
             label_visibility="collapsed",
-            key="stock_detail_symbol_input",
+            key=f"stock_detail_symbol_input_{initial_sym}",
         )
     with top_c3:
         st.write("")
@@ -297,26 +297,9 @@ try:
             use_container_width=True,
             key="stock_detail_refresh_btn",
         )
-
-    # Quick-pick bar for owned holdings + Back to Portfolio link
-    nav_c1, nav_c2 = st.columns([4, 1])
-    with nav_c1:
-        if held_symbols:
-            quick_idx = held_symbols.index(initial_sym) if initial_sym in held_symbols else None
-            picked_held = st.selectbox(
-                "Or pick one of your holdings:",
-                options=held_symbols,
-                index=quick_idx,
-                placeholder="Select from your portfolio...",
-                key="stock_detail_held_picker",
-            )
-            if picked_held and picked_held != initial_sym:
-                st.session_state["selected_detail_symbol"] = picked_held
-                st.query_params["symbol"] = picked_held
-                st.rerun()
-    with nav_c2:
+    with top_c5:
         st.write("")
-        st.page_link("pages/1_Portfolio.py", label="← Back to Portfolio", use_container_width=True)
+        st.page_link("pages/1_Portfolio.py", label="← Portfolio", use_container_width=True)
 
     symbol = initial_sym
     st.session_state["selected_detail_symbol"] = symbol
@@ -663,43 +646,48 @@ try:
                 f"**{format_et_timestamp(user_conviction.expires_at)}** — currently ignored until you reconfirm."
             )
         else:
-            st.caption("No personal conviction recorded for this symbol yet.")
+            st.caption("Current Conviction: **— Not Rated** (`NULL` in database — not factored into calculations).")
 
-        default_slider = (
+        conv_options: List[Optional[int]] = [None, 1, 2, 3, 4, 5]
+        default_choice: Optional[int] = (
             user_conviction.score
             if user_conviction.is_available and user_conviction.score in CONVICTION_LABELS
-            else (user_conviction.raw_score if user_conviction.raw_score in CONVICTION_LABELS else 3)
+            else None
         )
         picked_score = st.select_slider(
             f"Select Conviction Level for {symbol}",
-            options=[1, 2, 3, 4, 5],
-            value=default_slider,
-            format_func=lambda s: CONVICTION_LABELS[s],
+            options=conv_options,
+            value=default_choice,
+            format_func=lambda s: "— Not Rated" if s is None else CONVICTION_LABELS[s],
             key=f"detail_conviction_slider_{symbol}",
         )
     with conv_right:
         st.write("")
         st.write("")
+        save_label = "💾 Save Conviction (30d)" if picked_score is not None else "💾 Save as Not Rated"
         if st.button(
-            "💾 Save Conviction (30d)",
+            save_label,
             type="primary",
             use_container_width=True,
             key=f"detail_save_conviction_{symbol}",
         ):
-            strategy_service.set_user_conviction(current_user_id, symbol, int(picked_score))
-            st.session_state["stock_detail_flash"] = (
-                f"✅ Saved conviction **{CONVICTION_LABELS[int(picked_score)]}** for **{symbol}** "
-                f"(valid for {CONVICTION_MAX_AGE_DAYS} days)."
-            )
+            strategy_service.set_user_conviction(current_user_id, symbol, picked_score)
+            if picked_score is not None:
+                st.session_state["stock_detail_flash"] = (
+                    f"✅ Saved conviction **{CONVICTION_LABELS[int(picked_score)]}** for **{symbol}** "
+                    f"(valid for {CONVICTION_MAX_AGE_DAYS} days)."
+                )
+            else:
+                st.session_state["stock_detail_flash"] = f"Saved **{symbol}** conviction as **— Not Rated**."
             st.rerun()
         if user_conviction.is_available or user_conviction.is_expired:
             if st.button(
-                "🗑️ Clear Conviction",
+                "🗑️ Clear to Not Rated",
                 use_container_width=True,
                 key=f"detail_clear_conviction_{symbol}",
             ):
                 strategy_service.set_user_conviction(current_user_id, symbol, None)
-                st.session_state["stock_detail_flash"] = f"Cleared personal conviction for **{symbol}**."
+                st.session_state["stock_detail_flash"] = f"Cleared personal conviction for **{symbol}** to **Not Rated**."
                 st.rerun()
 
     # ==========================================================
