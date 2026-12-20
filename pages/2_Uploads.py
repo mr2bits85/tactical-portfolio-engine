@@ -112,14 +112,39 @@ try:
         user_record = get_or_create_user_record(session, current_user["email"])
         current_user_id = user_record.id
 
-    tab_portfolio, tab_quant = st.tabs(
-        ["📈 Portfolio Holdings (Fidelity CSV)", "⭐ Seeking Alpha Quant Ratings (.xlsx)"]
-    )
+    # Stateful Tab Switcher (prevents file_uploader / Parse reruns from snapping back to Portfolio tab!)
+    if "uploads_active_tab" not in st.session_state:
+        st.session_state["uploads_active_tab"] = "PORTFOLIO"
+    active_upload_tab = st.session_state["uploads_active_tab"]
+    if active_upload_tab not in ("PORTFOLIO", "QUANT"):
+        active_upload_tab = "PORTFOLIO"
+        st.session_state["uploads_active_tab"] = "PORTFOLIO"
+
+    ut1, ut2 = st.columns(2)
+    with ut1:
+        if st.button(
+            "📈 Portfolio Holdings (Fidelity CSV)",
+            type="primary" if active_upload_tab == "PORTFOLIO" else "secondary",
+            use_container_width=True,
+            key="uploads_nav_portfolio",
+        ):
+            st.session_state["uploads_active_tab"] = "PORTFOLIO"
+            st.rerun()
+    with ut2:
+        if st.button(
+            "⭐ Seeking Alpha Quant Ratings (.xlsx)",
+            type="primary" if active_upload_tab == "QUANT" else "secondary",
+            use_container_width=True,
+            key="uploads_nav_quant",
+        ):
+            st.session_state["uploads_active_tab"] = "QUANT"
+            st.rerun()
+    st.markdown("---")
 
     # ==========================================================
     # Tab 1: Fidelity Trader Plus CSV Upload (User-Scoped)
     # ==========================================================
-    with tab_portfolio:
+    if active_upload_tab == "PORTFOLIO":
         st.subheader("Upload Fidelity Trader Plus CSV")
         st.caption(
             "Scoped to your account only. Required columns: **Account, Symbol, Quantity, Basis** (in any order). "
@@ -343,7 +368,7 @@ try:
     # ==========================================================
     # Tab 2: Seeking Alpha Quant Ratings Upload (Global Upsert)
     # ==========================================================
-    with tab_quant:
+    elif active_upload_tab == "QUANT":
         st.subheader("Upload Seeking Alpha Quant Ratings (.xlsx)")
         st.caption(
             f"Shared globally across all users. Upsert-only: rows with a valid numeric **Quant Rating** "

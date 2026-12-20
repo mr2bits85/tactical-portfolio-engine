@@ -769,6 +769,18 @@ try:
             unsafe_allow_html=True,
         )
         st.write("")
+    if pass1.conviction_review_note:
+        dismissed_set = st.session_state.setdefault("dismissed_conv_review_notes", set())
+        note_sig = (symbol, pass1.conviction.score)
+        if note_sig not in dismissed_set:
+            cr_c1, cr_c2 = st.columns([5.2, 0.9])
+            with cr_c1:
+                st.info(pass1.conviction_review_note)
+            with cr_c2:
+                st.write("")
+                if st.button("✕ Dismiss", key=f"detail_dismiss_conv_note_{symbol}", use_container_width=True):
+                    dismissed_set.add(note_sig)
+                    st.rerun()
 
     p1_col, p2_col = st.columns(2)
     with p1_col:
@@ -1028,27 +1040,31 @@ try:
         else:
             st.caption("Current Conviction: **— Not Rated** (`NULL` in database — not factored into calculations).")
 
-        # Use integer sentinel 0 for 'Not Rated' because st.select_slider treats value=None as midpoint!
-        conv_options: List[int] = [0, 1, 2, 3, 4, 5]
-        default_choice: int = (
+        conv_options: List[int] = [1, 2, 3, 4, 5]
+        default_choice: Optional[int] = (
             int(user_conviction.score)
             if user_conviction.is_available and user_conviction.score in CONVICTION_LABELS
-            else 0
+            else None
         )
-        picked_raw = st.select_slider(
-            f"Select Conviction Level for {symbol}",
+        picked_raw = st.segmented_control(
+            f"Select Conviction Level for {symbol} (1–5)",
             options=conv_options,
-            value=default_choice,
-            format_func=lambda s: "— Not Rated" if s == 0 else CONVICTION_LABELS[s],
-            key=f"detail_conv_slider_v2_{symbol}",
+            selection_mode="single",
+            default=default_choice,
+            key=f"detail_conv_pill_{symbol}",
         )
-        picked_score: Optional[int] = None if picked_raw == 0 else int(picked_raw)
+        picked_score: Optional[int] = int(picked_raw) if picked_raw is not None else None
+        st.caption(
+            f"Selected: **{CONVICTION_LABELS[picked_score]}**"
+            if picked_score in CONVICTION_LABELS
+            else "Selected: **— Not Rated** (`NULL` — tap any number 1–5 to rate)"
+        )
     with conv_right:
         st.write("")
         st.write("")
-        save_label = "💾 Save Conviction (30d)" if picked_score is not None else "💾 Save as Not Rated"
+        save_lbl = "💾 Save Conviction (30d)" if picked_score is not None else "💾 Save as Not Rated"
         if st.button(
-            save_label,
+            save_lbl,
             type="primary",
             use_container_width=True,
             key=f"detail_save_conviction_{symbol}",
@@ -1056,21 +1072,25 @@ try:
             strategy_service.set_user_conviction(current_user_id, symbol, picked_score)
             if picked_score is not None:
                 st.session_state["stock_detail_flash"] = (
-                    f"✅ Saved conviction **{CONVICTION_LABELS[int(picked_score)]}** for **{symbol}** "
+                    f"✅ Saved conviction **{CONVICTION_LABELS[picked_score]}** for **{symbol}** "
                     f"(valid for {CONVICTION_MAX_AGE_DAYS} days)."
                 )
             else:
-                st.session_state["stock_detail_flash"] = f"Saved **{symbol}** conviction as **— Not Rated**."
+                st.session_state["stock_detail_flash"] = (
+                    f"Removed personal conviction for **{symbol}** (now **— Not Rated**)."
+                )
             st.rerun()
-        if user_conviction.is_available or user_conviction.is_expired:
-            if st.button(
-                "🗑️ Clear to Not Rated",
-                use_container_width=True,
-                key=f"detail_clear_conviction_{symbol}",
-            ):
-                strategy_service.set_user_conviction(current_user_id, symbol, None)
-                st.session_state["stock_detail_flash"] = f"Cleared personal conviction for **{symbol}** to **Not Rated**."
-                st.rerun()
+        if st.button(
+            "🗑️ Remove Conviction",
+            use_container_width=True,
+            disabled=not (user_conviction.is_available or user_conviction.is_expired),
+            key=f"detail_clear_conviction_{symbol}",
+            help="Clears personal conviction back to Not Rated (NULL).",
+        ):
+            strategy_service.set_user_conviction(current_user_id, symbol, None)
+            st.session_state.pop(f"detail_conv_pill_{symbol}", None)
+            st.session_state["stock_detail_flash"] = f"Removed personal conviction for **{symbol}** (now **— Not Rated**)."
+            st.rerun()
 
     # ==========================================================
     # Section 6: Personal Notes (Per-User, Persisted in Cloud SQL)

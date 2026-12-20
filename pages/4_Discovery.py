@@ -36,9 +36,15 @@ from quant_ratings_service import (
 from security_guardrails import (
     FLAG_BDC,
     FLAG_CCORP_MLP_ETF,
+    FLAG_COMMODITY_K1_ETF,
     FLAG_FOREIGN_ADR,
+    FLAG_FOREIGN_OTC_FEE,
+    FLAG_FOREIGN_UCITS_PFIC,
     FLAG_LEVERAGED_ETF,
     FLAG_METADATA,
+    FLAG_MICRO_CAP_PENNY,
+    FLAG_MLP_K1,
+    FLAG_OPTION_INCOME_ROC,
     FLAG_REIT,
     FLAG_ROYALTY_TRUST,
     SecurityGuardrailService,
@@ -102,8 +108,9 @@ render_sidebar(current_user)
 
 st.title("🔍 Discovery & Opportunity Screener")
 st.caption(
-    f"Instant screening across fresh (< {QUANT_RATING_MAX_AGE_DAYS}d) Seeking Alpha Stocks & ETFs with "
-    "3-Tier Tax-Trap & Security Guardrails (0 Yahoo Finance calls to screen; optional capped Top-15 live enrichment)."
+    f"Screen fresh (< {QUANT_RATING_MAX_AGE_DAYS}d) Seeking Alpha Stocks & ETFs with "
+    "3-Tier Tax-Trap & Security Guardrails, automatic batched Recent Prices (live intraday or last market close), "
+    "and optional capped Top-15 Wall Street Analyst enrichment."
 )
 
 session = SessionLocal()
@@ -168,6 +175,36 @@ try:
         )
 
     with st.expander("🛡️ Security & Tax-Trap Guardrail Filters", expanded=True):
+        g_hdr_c1, g_hdr_c2 = st.columns([6.0, 0.55])
+        with g_hdr_c1:
+            st.caption("Filter out tax headaches, high-fee/illiquid structures, or specific badged categories.")
+        with g_hdr_c2:
+            with st.popover("ℹ️", help="View short investor explanations of every Tier 1, Tier 2, and Tier 3 asset type"):
+                st.markdown("#### 🛡️ Guardrail Tier Explainer")
+                st.caption("Why these asset types are flagged or filtered out by default:")
+
+                st.markdown("**🚨 Tier 1 — Severe Tax Traps (Hidden by default)**")
+                for code in (FLAG_MLP_K1, FLAG_COMMODITY_K1_ETF, FLAG_FOREIGN_UCITS_PFIC):
+                    m = FLAG_METADATA[code]
+                    st.markdown(f"- **{m['badge']}** — {m['detail']}")
+
+                st.markdown("**⚠️ Tier 2 — Structural / Fee / Liquidity Caution (Hidden by default)**")
+                for code in (FLAG_OPTION_INCOME_ROC, FLAG_FOREIGN_OTC_FEE, FLAG_MICRO_CAP_PENNY):
+                    m = FLAG_METADATA[code]
+                    st.markdown(f"- **{m['badge']}** — {m['detail']}")
+
+                st.markdown("**ℹ️ Tier 3 — Badged Categories (Shown with clear warnings)**")
+                for code in (
+                    FLAG_LEVERAGED_ETF,
+                    FLAG_REIT,
+                    FLAG_BDC,
+                    FLAG_ROYALTY_TRUST,
+                    FLAG_FOREIGN_ADR,
+                    FLAG_CCORP_MLP_ETF,
+                ):
+                    m = FLAG_METADATA[code]
+                    st.markdown(f"- **{m['badge']}** — {m['detail']}")
+
         g1, g2, g3, g4 = st.columns([1.6, 1.7, 1.5, 1.8])
         with g1:
             hide_tier1 = st.checkbox(
@@ -217,6 +254,10 @@ try:
             ],
             index=0,
             key="disc_sort_by",
+            help=(
+                "Quant Rating is Seeking Alpha's 1.00–5.00 score (many top stocks tie at 4.99). "
+                "Quant Ranking is Seeking Alpha's exact #1, #2, #3... overall rank that breaks those ties."
+            ),
         )
     with s2:
         max_rows = st.selectbox(
@@ -356,14 +397,14 @@ try:
     if not visible_items:
         st.info("No securities matched your current filters. Try lowering Min Quant Rating or adjusting Market Cap.")
     else:
-        # Optional Rate-Limited Top-15 Live Enrichment (Prices + Cached Analyst Consensus)
-        act_c1, act_c2, act_c3 = st.columns([2.2, 1.5, 1.1])
+        # Optional Rate-Limited Top-15 Wall Street Analyst Enrichment + Stock Detail Jump
+        act_c1, act_c2, act_c3 = st.columns([2.3, 1.4, 1.1])
         with act_c1:
             enrich_top_btn = st.button(
-                f"🔄 Enrich Top {min(MAX_UNCACHED_BATCH, len(visible_items))} with Live Price & Analyst Count",
+                f"✨ Enrich Top {min(MAX_UNCACHED_BATCH, len(visible_items))} with Analyst Count & Yahoo Targets",
                 key="disc_enrich_top15",
                 help=(
-                    f"Pulls batched live yfinance prices + cached 48h Wall Street consensus "
+                    f"Pulls 48h cached Wall Street consensus targets & analyst counts from Yahoo Finance "
                     f"(strictly capped at {MAX_UNCACHED_BATCH} uncached tickers with polite pacing)."
                 ),
             )
@@ -380,24 +421,36 @@ try:
                 st.query_params["symbol"] = pick_sym
                 st.switch_page("pages/6_Stock_Detail.py")
 
-        enriched_quotes: Dict[str, Any] = {}
-        enriched_funds: Dict[str, Any] = {}
-        top_syms = [it["symbol"] for it in visible_items[:MAX_UNCACHED_BATCH]]
+        visible_syms = [it["symbol"] for it in visible_items]
+        top_syms = visible_syms[:MAX_UNCACHED_BATCH]
 
+        market_svc = MarketDataService(session)
         fund_svc = FundamentalsService(session)
+
+        # Always populate Recent Price (live intraday during market hours, last market close when closed)
+        # via the shared 15-min Postgres snapshot cache + 1 single batched yf.download call for any uncached rows.
+        with st.spinner(f"Loading recent prices for {len(visible_syms)} displayed security(ies)..."):
+            recent_quotes = market_svc.get_quotes(
+                visible_syms,
+                auto_fetch_missing=True,
+            )
+
         if enrich_top_btn:
-            market_svc = MarketDataService(session)
-            with st.spinner(f"Enriching top {len(top_syms)} finalists (live prices + 48h cached consensus)..."):
-                enriched_quotes = market_svc.get_quotes(top_syms, auto_fetch_missing=True)
+            with st.spinner(f"Enriching top {len(top_syms)} finalists with Wall Street analyst counts & targets..."):
                 enriched_funds = fund_svc.get_fundamentals_batch(
+                    visible_syms,
+                    auto_fetch_missing=False,
+                )
+                top_funds = fund_svc.get_fundamentals_batch(
                     top_syms,
                     auto_fetch_missing=True,
                     max_uncached=MAX_UNCACHED_BATCH,
                 )
+                enriched_funds.update(top_funds)
         else:
-            # Always read already-cached fundamentals from Postgres (0 API calls!)
+            # Always read already-cached fundamentals from Postgres (0 extra API calls!)
             enriched_funds = fund_svc.get_fundamentals_batch(
-                [it["symbol"] for it in visible_items],
+                visible_syms,
                 auto_fetch_missing=False,
             )
 
@@ -406,23 +459,23 @@ try:
             row = it["row"]
             sym = it["symbol"]
             g_res = it["guardrail"]
-            q = enriched_quotes.get(sym)
+            q = recent_quotes.get(sym)
             f_snap = enriched_funds.get(sym)
-            live_p = q.price if (q is not None and q.is_available) else None
+            recent_p = q.price if (q is not None and q.is_available) else None
 
-            q_res_proxy = quant_svc.get_rating(sym) if (live_p is not None and row.sa_target_price) else None
-            resolved_tgt = resolve_target_price(live_p, f_snap, q_res_proxy) if (f_snap or live_p) else None
+            # Prefer cached Yahoo consensus target (reliable analyst count), else SA derived target
+            yf_tgt = (
+                float(f_snap.target_mean_price)
+                if (f_snap is not None and f_snap.is_available and f_snap.target_mean_price and f_snap.target_mean_price > 0)
+                else None
+            )
+            tgt_val = yf_tgt if yf_tgt is not None else row.sa_target_price
 
-            tgt_val = (
-                resolved_tgt.target_price
-                if (resolved_tgt and resolved_tgt.target_price is not None)
-                else row.sa_target_price
-            )
-            upside_str = (
-                f"{resolved_tgt.live_upside_pct:+.1f}%"
-                if (resolved_tgt and resolved_tgt.live_upside_pct is not None)
-                else "—"
-            )
+            upside_str = "—"
+            if recent_p is not None and recent_p > 0 and tgt_val is not None and tgt_val > 0:
+                upside_pct = ((float(tgt_val) - recent_p) / recent_p) * 100.0
+                upside_str = f"{upside_pct:+.1f}%"
+
             analyst_str = (
                 str(f_snap.analyst_count)
                 if (f_snap and f_snap.is_available and f_snap.analyst_count is not None)
@@ -439,9 +492,9 @@ try:
                     "Factor Grades": _fmt_grade_summary(it["metrics"], row.asset_class),
                     "Size (Cap/AUM)": _fmt_cap(row.market_cap),
                     "Industry / Sub-Class": (row.sector_industry or "—")[:30],
-                    "Live Price": f"${live_p:,.2f}" if live_p is not None else "—",
+                    "Recent Price": f"${recent_p:,.2f}" if recent_p is not None else "—",
                     "Target": f"${tgt_val:,.2f}" if tgt_val is not None else "—",
-                    "Live Upside": upside_str,
+                    "Target % Upside": upside_str,
                     "Analysts": analyst_str,
                     "Payout %": f"{it['payout_pct']:.0f}%" if it["payout_pct"] is not None else "—",
                 }

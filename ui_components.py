@@ -25,6 +25,17 @@ def render_sidebar(current_user: Any) -> None:
 
     with st.sidebar:
         st.title("Navigation")
+        st.page_link("app.py", label="Dashboard", icon="🏠")
+        st.page_link("pages/0_Action_Center.py", label="Action Center", icon="🎯")
+        st.page_link("pages/1_Portfolio.py", label="Portfolio", icon="📈")
+        st.page_link("pages/2_Uploads.py", label="Uploads", icon="📤")
+        st.page_link("pages/3_TQQQ_Manager.py", label="TQQQ Manager", icon="📊")
+        st.page_link("pages/4_Discovery.py", label="Discovery", icon="🔍")
+        st.page_link("pages/6_Stock_Detail.py", label="Stock Detail", icon="📋")
+        st.page_link("pages/5_Settings.py", label="Settings", icon="⚙️")
+        st.page_link("pages/_2_Resolution_Center.py", label="Resolution Center", icon="🔧")
+
+        st.markdown("---")
         if current_user:
             email = (
                 current_user.get("email", "Unknown")
@@ -36,17 +47,6 @@ def render_sidebar(current_user: Any) -> None:
                 st.success("🔑 Admin")
         else:
             st.warning("Running in development mode")
-
-        st.markdown("---")
-        st.page_link("app.py", label="📊 Dashboard", icon="🏠")
-        st.page_link("pages/0_Action_Center.py", label="🎯 Action Center", icon="🎯")
-        st.page_link("pages/1_Portfolio.py", label="📈 Portfolio", icon="📁")
-        st.page_link("pages/2_Uploads.py", label="📤 Uploads", icon="📤")
-        st.page_link("pages/3_TQQQ_Manager.py", label="📊 TQQQ Manager", icon="📈")
-        st.page_link("pages/4_Discovery.py", label="🔍 Discovery", icon="🔎")
-        st.page_link("pages/6_Stock_Detail.py", label="🔎 Stock Detail", icon="📋")
-        st.page_link("pages/5_Settings.py", label="⚙️ Settings", icon="⚙️")
-        st.page_link("pages/_2_Resolution_Center.py", label="🔧 Resolution Center", icon="🔧")
 
 
 def format_price_cell(quote: Optional[PriceQuote]) -> str:

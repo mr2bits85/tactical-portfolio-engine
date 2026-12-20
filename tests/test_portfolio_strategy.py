@@ -1073,6 +1073,16 @@ class TestBundleCLogicCalibrationAndDoNotTrade(unittest.TestCase):
         self.assertEqual(ev_ijr.rule_name, ap_ijr.rule_name)
         self.assertNotEqual(ap_ijr.rule_name, "CORE_THESIS_REVIEW")
 
+        # Scenario 3: Low conviction (2/5) on High Quality stock produces soft conviction_review_note (not orange divergence_warning)
+        conv_2 = build_user_conviction(2, now, as_of_utc=now)
+        p1_low_c = evaluate_pass1_quality(
+            "MU", 806.37, tech_mu, quant_rating_result=q_mu,
+            market_regime=regime, conviction=conv_2, fundamentals=f_mu,
+        )
+        self.assertIsNone(p1_low_c.divergence_warning)
+        self.assertIsNotNone(p1_low_c.conviction_review_note)
+        self.assertIn("Conviction review suggested", p1_low_c.conviction_review_note)
+
 
 if __name__ == "__main__":
     unittest.main()

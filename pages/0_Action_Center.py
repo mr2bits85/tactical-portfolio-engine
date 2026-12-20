@@ -501,28 +501,36 @@ try:
             if etf and etf not in needed_sector_etfs:
                 needed_sector_etfs.append(etf)
 
-        market_regime = _get_cached_market_regime(
-            market_service,
-            force_refresh=force_refresh_all,
-            sector_etfs=needed_sector_etfs,
-        )
-
-        live_quotes = (
-            market_service.get_quotes(
-                assigned_symbols,
-                broker_name="Fidelity",
+        with st.spinner(
+            "⏳ Loading live prices, market regime, indicators, and outstanding actions — please wait a few seconds..."
+        ):
+            market_regime = _get_cached_market_regime(
+                market_service,
                 force_refresh=force_refresh_all,
-                auto_fetch_missing=True,
+                sector_etfs=needed_sector_etfs,
             )
-            if assigned_symbols
-            else {}
-        )
-        all_technicals = _get_cached_technicals(
-            market_service=market_service,
-            symbols=assigned_symbols,
-            live_quotes=live_quotes,
-            force_refresh=force_refresh_all,
-        )
+
+            live_quotes = (
+                market_service.get_quotes(
+                    assigned_symbols,
+                    broker_name="Fidelity",
+                    force_refresh=force_refresh_all,
+                    auto_fetch_missing=True,
+                )
+                if assigned_symbols
+                else {}
+            )
+            all_technicals = _get_cached_technicals(
+                market_service=market_service,
+                symbols=assigned_symbols,
+                live_quotes=live_quotes,
+                force_refresh=force_refresh_all,
+            )
+            tqqq_analysis = (
+                TqqqManagerService(session).analyze(force_refresh=force_refresh_all)
+                if has_tqqq_position
+                else None
+            )
         agg_equities = _aggregate_equity_positions(equity_only_rows)
 
         # ---- 2A. Unassigned Holdings Alert ----
@@ -536,9 +544,7 @@ try:
         # ---- 2B. TQQQ Engine Status Strip (when TQQQ is held) ----
         if has_tqqq_position:
             st.markdown("#### 📊 TQQQ Manager Signal")
-            tqqq_service = TqqqManagerService(session)
-            tqqq_analysis = tqqq_service.analyze(force_refresh=force_refresh_all)
-            if tqqq_analysis.is_available and tqqq_analysis.signal is not None:
+            if tqqq_analysis is not None and tqqq_analysis.is_available and tqqq_analysis.signal is not None:
                 sig = tqqq_analysis.signal
                 tq_c1, tq_c2, tq_c3 = st.columns([4.0, 1.2, 1.2])
                 with tq_c1:

@@ -502,6 +502,28 @@ def _build_missing_data_badge_html(
     return f'<span class="action-badge changed">⚠️ Partial Data: No {html.escape(" / ".join(missing))}</span>'
 
 
+def _render_dismissible_conviction_review(
+    symbol: str,
+    pass1: Pass1QualityResult,
+    key_prefix: str = "card",
+) -> None:
+    """Render the soft, dismissible Conviction Review Suggested banner (conv 1–2 + High Quality)."""
+    note = getattr(pass1, "conviction_review_note", None)
+    if not note:
+        return
+    dismissed_set = st.session_state.setdefault("dismissed_conv_review_notes", set())
+    note_sig = (symbol, pass1.conviction.score)
+    if note_sig in dismissed_set:
+        return
+    cr_c1, cr_c2 = st.columns([5.3, 0.85])
+    with cr_c1:
+        st.info(note)
+    with cr_c2:
+        if st.button("✕ Dismiss", key=f"{key_prefix}_dismiss_conv_{symbol}", use_container_width=True):
+            dismissed_set.add(note_sig)
+            st.rerun()
+
+
 def _render_core_action_card(
     pos: Dict[str, Any],
     quote: Optional[PriceQuote],
@@ -1357,8 +1379,7 @@ try:
                 "🚀 Momentum": BUCKET_MOMENTUM,
                 "🔒 Do Not Trade": BUCKET_DO_NOT_TRADE,
             }
-            # Use integer sentinel 0 for 'Not Rated' (st.select_slider treats value=None as midpoint!)
-            conv_options_inbox: List[int] = [0, 1, 2, 3, 4, 5]
+            conv_options_inbox: List[int] = [1, 2, 3, 4, 5]
             pending_selections: Dict[str, str] = {}
             pending_convictions: Dict[str, Optional[int]] = {}
 
@@ -1370,10 +1391,10 @@ try:
                     pos = agg_equities[sym]
                     company_name = pos.get("description") or "Equity"
                     existing_conv = user_convictions.get(sym)
-                    init_conv_int = (
+                    init_conv: Optional[int] = (
                         int(existing_conv.score)
                         if (existing_conv and existing_conv.is_available and existing_conv.score in CONVICTION_LABELS)
-                        else 0
+                        else None
                     )
                     with col:
                         with st.container(border=True):
@@ -1396,20 +1417,21 @@ try:
                                 label_visibility="collapsed",
                                 key=f"inbox_pick_{sym}",
                             )
-                            picked_conv_raw = st.select_slider(
+                            picked_conv_raw = st.segmented_control(
                                 f"Conviction ({sym})",
                                 options=conv_options_inbox,
-                                value=init_conv_int,
-                                format_func=lambda s: "—" if s == 0 else str(s),
-                                key=f"inbox_conv_v2_{sym}",
+                                selection_mode="single",
+                                default=init_conv,
+                                label_visibility="collapsed",
+                                key=f"inbox_conv_pill_{sym}",
                             )
-                            picked_conv: Optional[int] = None if picked_conv_raw == 0 else int(picked_conv_raw)
-                            conv_txt = "— Not Rated" if picked_conv is None else CONVICTION_LABELS[picked_conv]
+                            picked_conv: Optional[int] = int(picked_conv_raw) if picked_conv_raw is not None else None
+                            conv_txt = CONVICTION_LABELS[picked_conv] if picked_conv in CONVICTION_LABELS else "— Not Rated"
                             st.caption(f"Conviction: **{conv_txt}**")
                             if picked in label_to_bucket:
                                 pending_selections[sym] = label_to_bucket[picked]
-                                if picked_conv is not None:
-                                    pending_convictions[sym] = int(picked_conv)
+                                if picked_conv is not None or init_conv is not None:
+                                    pending_convictions[sym] = picked_conv
 
             if st.button(
                 f"💾 Save Selected Assignments ({len(pending_selections)} selected)",
@@ -1422,7 +1444,7 @@ try:
                     strategy_service.bulk_set_user_convictions(current_user_id, pending_convictions)
                 for sym_saved in pending_selections:
                     st.session_state.pop(f"inbox_pick_{sym_saved}", None)
-                    st.session_state.pop(f"inbox_conv_v2_{sym_saved}", None)
+                    st.session_state.pop(f"inbox_conv_pill_{sym_saved}", None)
                 conv_note = f" and saved **{len(pending_convictions)}** conviction(s)" if pending_convictions else ""
                 st.session_state["portfolio_flash_msg"] = (
                     f"✅ Assigned **{cnt}** symbol(s) to Core / Momentum / Do Not Trade{conv_note}."
@@ -1498,10 +1520,10 @@ try:
                 )
         st.dataframe(pd.DataFrame(rows_for_ui), use_container_width=True, hide_index=True)
 
-        # Bulk Bucket & Conviction Manager (Card-Based with Visual Conviction Slider!)
+        # Bulk Bucket & Conviction Manager (Card-Based with Option A 1–5 Pill Bar inside st.form!)
         manageable_symbols = sorted(s for s in equity_symbols if s not in DEDICATED_MANAGER_SYMBOLS)
         if manageable_symbols:
-            conv_slider_options: List[int] = [0, 1, 2, 3, 4, 5]
+            conv_pill_options: List[int] = [1, 2, 3, 4, 5]
             bucket_pill_to_val = {
                 "🏛️ Core": BUCKET_CORE,
                 "🚀 Momentum": BUCKET_MOMENTUM,
@@ -1515,86 +1537,109 @@ try:
 
             with st.expander("⚙️ Bulk Manage Buckets & Convictions (Cards)"):
                 st.caption(
-                    "Adjust **Core / Momentum / Do Not Trade** buckets and slide **Conviction** (`—` = Not Rated, `1` = Bearish/Exit … `5` = Max Conviction) "
-                    "on any cards below, then click **💾 Save Changes**."
+                    "Pick **Core / Momentum / Do Not Trade** and tap **Conviction (`1` = Uncertain … `5` = Max; "
+                    "tap the active number again to clear to Not Rated)** across as many cards as you like — "
+                    "nothing reloads until you click **💾 Save Buckets & Convictions** below."
                 )
-                pending_bucket_edits: Dict[str, str] = {}
-                pending_conv_edits: Dict[str, Optional[int]] = {}
+                short_conv_labels = {
+                    1: "1 · Uncertain",
+                    2: "2 · Cautious",
+                    3: "3 · Standard",
+                    4: "4 · High",
+                    5: "5 · Max",
+                }
+                with st.form("bulk_manage_buckets_convictions_form", clear_on_submit=False):
+                    form_bucket_choices: Dict[str, str] = {}
+                    form_conv_choices: Dict[str, Optional[int]] = {}
+                    orig_buckets: Dict[str, str] = {}
+                    orig_convs: Dict[str, Optional[int]] = {}
 
-                cols_per_row = 3
-                for row_start in range(0, len(manageable_symbols), cols_per_row):
-                    row_syms = manageable_symbols[row_start : row_start + cols_per_row]
-                    row_cols = st.columns(cols_per_row)
-                    for col, sym in zip(row_cols, row_syms):
-                        pos = agg_equities[sym]
-                        company_name = pos.get("description") or "Equity"
-                        cur_bucket = user_categories.get(sym, BUCKET_UNASSIGNED)
-                        c_obj = user_convictions.get(sym)
-                        cur_conv: Optional[int] = (
-                            c_obj.score
-                            if (c_obj and c_obj.is_available and c_obj.score in CONVICTION_LABELS)
-                            else None
-                        )
-                        cur_conv_int = int(cur_conv) if cur_conv is not None else 0
-                        with col:
-                            with st.container(border=True):
-                                st.markdown(
-                                    "".join(
-                                        [
-                                            '<div class="inbox-card-header">',
-                                            f'<span class="inbox-card-symbol">{html.escape(sym)}</span>',
-                                            f'<span class="inbox-card-name" title="{html.escape(company_name)}">{html.escape(company_name)}</span>',
-                                            "</div>",
-                                        ]
-                                    ),
-                                    unsafe_allow_html=True,
-                                )
-                                picked_pill = st.segmented_control(
-                                    f"Bucket for {sym}",
-                                    options=["🏛️ Core", "🚀 Momentum", "🔒 Do Not Trade"],
-                                    selection_mode="single",
-                                    default=bucket_val_to_pill.get(cur_bucket),
-                                    label_visibility="collapsed",
-                                    key=f"bulk_bucket_{sym}",
-                                )
-                                new_bucket = bucket_pill_to_val.get(picked_pill, BUCKET_UNASSIGNED)
-                                if new_bucket != cur_bucket:
-                                    pending_bucket_edits[sym] = new_bucket
+                    cols_per_row = 3
+                    for row_start in range(0, len(manageable_symbols), cols_per_row):
+                        row_syms = manageable_symbols[row_start : row_start + cols_per_row]
+                        row_cols = st.columns(cols_per_row)
+                        for col, sym in zip(row_cols, row_syms):
+                            pos = agg_equities[sym]
+                            company_name = pos.get("description") or "Equity"
+                            cur_bucket = user_categories.get(sym, BUCKET_UNASSIGNED)
+                            c_obj = user_convictions.get(sym)
+                            cur_conv: Optional[int] = (
+                                int(c_obj.score)
+                                if (c_obj and c_obj.is_available and c_obj.score in CONVICTION_LABELS)
+                                else None
+                            )
+                            orig_buckets[sym] = cur_bucket
+                            orig_convs[sym] = cur_conv
+                            with col:
+                                with st.container(border=True):
+                                    cur_badge = (
+                                        f'<span class="action-badge on-track">{html.escape(short_conv_labels[cur_conv])}</span>'
+                                        if cur_conv in short_conv_labels
+                                        else '<span class="action-badge quant">— Not Rated</span>'
+                                    )
+                                    st.markdown(
+                                        "".join(
+                                            [
+                                                '<div class="inbox-card-header">',
+                                                f'<div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;">'
+                                                f'<span class="inbox-card-symbol">{html.escape(sym)}</span>{cur_badge}</div>',
+                                                f'<span class="inbox-card-name" title="{html.escape(company_name)}">{html.escape(company_name)}</span>',
+                                                "</div>",
+                                            ]
+                                        ),
+                                        unsafe_allow_html=True,
+                                    )
+                                    picked_pill = st.segmented_control(
+                                        f"Bucket for {sym}",
+                                        options=["🏛️ Core", "🚀 Momentum", "🔒 Do Not Trade"],
+                                        selection_mode="single",
+                                        default=bucket_val_to_pill.get(cur_bucket),
+                                        label_visibility="collapsed",
+                                        key=f"bulk_form_bucket_{sym}",
+                                    )
+                                    form_bucket_choices[sym] = bucket_pill_to_val.get(picked_pill, BUCKET_UNASSIGNED)
 
-                                picked_c_raw = st.select_slider(
-                                    f"Conviction ({sym})",
-                                    options=conv_slider_options,
-                                    value=cur_conv_int,
-                                    format_func=lambda s: "—" if s == 0 else str(s),
-                                    key=f"bulk_conv_v2_{sym}",
-                                )
-                                picked_c: Optional[int] = None if picked_c_raw == 0 else int(picked_c_raw)
-                                c_caption = "— Not Rated" if picked_c is None else CONVICTION_LABELS[picked_c]
-                                st.caption(f"Conviction: **{c_caption}**")
-                                if picked_c != cur_conv:
-                                    pending_conv_edits[sym] = picked_c
+                                    picked_c_val = st.segmented_control(
+                                        f"Conviction ({sym})",
+                                        options=conv_pill_options,
+                                        selection_mode="single",
+                                        default=cur_conv,
+                                        label_visibility="collapsed",
+                                        key=f"bulk_form_conv_pill_{sym}",
+                                    )
+                                    form_conv_choices[sym] = int(picked_c_val) if picked_c_val is not None else None
 
-                total_pending = len(set(pending_bucket_edits.keys()) | set(pending_conv_edits.keys()))
-                if st.button(
-                    f"💾 Save Buckets & Convictions ({total_pending} modified)"
-                    if total_pending > 0
-                    else "💾 Save Buckets & Convictions",
-                    type="primary",
-                    disabled=(total_pending == 0),
-                    key="save_bulk_reassign_btn",
-                ):
-                    msg_parts: List[str] = []
-                    if pending_bucket_edits:
-                        b_cnt = strategy_service.bulk_set_user_categories(current_user_id, pending_bucket_edits)
-                        msg_parts.append(f"**{b_cnt}** bucket(s)")
-                    if pending_conv_edits:
-                        c_cnt = strategy_service.bulk_set_user_convictions(current_user_id, pending_conv_edits)
-                        msg_parts.append(f"**{c_cnt}** conviction(s)")
-                    for sym_done in set(pending_bucket_edits.keys()) | set(pending_conv_edits.keys()):
-                        st.session_state.pop(f"bulk_bucket_{sym_done}", None)
-                        st.session_state.pop(f"bulk_conv_v2_{sym_done}", None)
-                    st.session_state["portfolio_flash_msg"] = f"✅ Updated {' and '.join(msg_parts)}."
-                    st.rerun()
+                    submitted_bulk = st.form_submit_button(
+                        "💾 Save Buckets & Convictions",
+                        type="primary",
+                    )
+
+                if submitted_bulk:
+                    pending_bucket_edits = {
+                        sym: val
+                        for sym, val in form_bucket_choices.items()
+                        if val != orig_buckets[sym]
+                    }
+                    pending_conv_edits = {
+                        sym: val
+                        for sym, val in form_conv_choices.items()
+                        if val != orig_convs[sym]
+                    }
+                    if not pending_bucket_edits and not pending_conv_edits:
+                        st.info("No bucket or conviction changes detected.")
+                    else:
+                        msg_parts: List[str] = []
+                        if pending_bucket_edits:
+                            b_cnt = strategy_service.bulk_set_user_categories(current_user_id, pending_bucket_edits)
+                            msg_parts.append(f"**{b_cnt}** bucket(s)")
+                        if pending_conv_edits:
+                            c_cnt = strategy_service.bulk_set_user_convictions(current_user_id, pending_conv_edits)
+                            msg_parts.append(f"**{c_cnt}** conviction(s)")
+                        for sym_done in set(pending_bucket_edits.keys()) | set(pending_conv_edits.keys()):
+                            st.session_state.pop(f"bulk_form_bucket_{sym_done}", None)
+                            st.session_state.pop(f"bulk_form_conv_pill_{sym_done}", None)
+                        st.session_state["portfolio_flash_msg"] = f"✅ Updated {' and '.join(msg_parts)}."
+                        st.rerun()
 
     # ==========================================================
     # Tab 2: Core Dashboard (Card-Based Action View)
@@ -1832,6 +1877,7 @@ try:
                         guardrail=sp_g,
                         fund_snap=sp_f,
                     )
+                    _render_dismissible_conviction_review(sp_sym, spotlight_item["pass1"], key_prefix="sp")
                     sb1, sb2, sb3, sb4, sb5 = st.columns([1.8, 1.3, 0.95, 1.25, 1.2])
                     with sb1:
                         if st.button(
@@ -1939,6 +1985,7 @@ try:
                             guardrail=g_res,
                             fund_snap=f_s,
                         )
+                        _render_dismissible_conviction_review(sym, item["pass1"], key_prefix="core")
 
                         # Explicit Core Thesis Decision controls whenever Thesis Review is shown on the card
                         if (
@@ -2359,6 +2406,7 @@ try:
                             guardrail=g_res,
                             fund_snap=f_s,
                         )
+                        _render_dismissible_conviction_review(sym, item["pass1"], key_prefix="mom")
 
                         # Per-Account Execution Rows when held in 2+ accounts
                         if len(acct_plans) > 1:

@@ -128,11 +128,11 @@ TRIGGER_CHANGE_THRESHOLD_PCT: float = 2.0
 # Expiring User Conviction & Relative Strength vs. SPY thresholds (Part 2)
 CONVICTION_MAX_AGE_DAYS: int = 30
 CONVICTION_LABELS: Dict[int, str] = {
-    1: "1 — Bearish / Exit",
-    2: "2 — Low Conviction",
-    3: "3 — Neutral / Hold",
-    4: "4 — High Conviction",
-    5: "5 — Max Conviction",
+    1: "1 — Uncertain (Tight Leash)",
+    2: "2 — Cautious (Tight Leash)",
+    3: "3 — Standard / Balanced",
+    4: "4 — High Conviction (Wide Leash)",
+    5: "5 — Max Conviction (Widest Leash)",
 }
 RS_OUTPERFORM_THRESHOLD_PCT: float = 2.0
 RS_LAG_THRESHOLD_PCT: float = -2.0
@@ -371,6 +371,7 @@ class Pass1QualityResult:
     sector_etf: Optional[str] = None
     rs_sector_20d_pct: Optional[float] = None
     rs_sector_label: str = "Unavailable"
+    conviction_review_note: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -1398,8 +1399,9 @@ def evaluate_pass1_quality(
         quality_grade = QUALITY_NEUTRAL
         quality_badge = "🟡 Neutral / Watch"
 
-    # 4. Anti-Echo-Chamber Divergence Detector
+    # 4. Anti-Echo-Chamber Divergence Detector & Soft Conviction Review Prompt
     divergence_warning: Optional[str] = None
+    conviction_review_note: Optional[str] = None
     falling_knife = bool(tech_ok and technicals is not None and technicals.is_falling_knife)
     if conv.is_available and conv.score is not None:
         if conv.score >= 4 and (quality_grade == QUALITY_WEAK or falling_knife):
@@ -1409,9 +1411,11 @@ def evaluate_pass1_quality(
                 f"but objective signals are Weak ({details}). Keep risk guardrails active."
             )
         elif conv.score <= 2 and quality_grade == QUALITY_STRONG and not falling_knife:
-            divergence_warning = (
-                f"⚡ Conviction vs. Market Divergence: Your conviction is Low ({conv.score}/5) "
-                "even though objective market quality & relative strength remain Strong."
+            score_txt = f"{composite_score:.1f}/5" if composite_score is not None else "High Quality"
+            conviction_review_note = (
+                f"💡 Conviction review suggested: You have rated this holding a lower conviction score "
+                f"({conv.score}/5), but it is objectively rated High Quality ({score_txt} across Quant, "
+                "analyst consensus, fundamentals, and relative strength). Consider updating your score."
             )
 
     all_reasons = tuple(weak_reasons if weak_reasons else positive_reasons)
@@ -1431,6 +1435,7 @@ def evaluate_pass1_quality(
         sector_etf=sector_etf,
         rs_sector_20d_pct=rs_sector_20d,
         rs_sector_label=rs_sector_label,
+        conviction_review_note=conviction_review_note,
     )
 
 
