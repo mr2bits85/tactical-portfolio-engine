@@ -236,3 +236,49 @@ class SecurityFlagOverrides(Base):
     flag_code: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
     note: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     updated_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class MarketBreadthSnapshots(Base):
+    __tablename__ = 'market_breadth_snapshots'
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    scanned_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    latest_bar_date: Mapped[datetime.date] = mapped_column(Date, nullable=False)
+    constituents_scanned: Mapped[int] = mapped_column(Integer, nullable=False)
+    constituents_requested: Mapped[int] = mapped_column(Integer, nullable=False)
+    cramer_proxy_pct: Mapped[float] = mapped_column(Float, nullable=False)
+    oscillator_state: Mapped[str] = mapped_column(String(20), nullable=False)  # OVERSOLD, NEUTRAL, OVERBOUGHT
+    mcclellan_osc: Mapped[float] = mapped_column(Float, nullable=False)
+    rana: Mapped[float] = mapped_column(Float, nullable=False)
+    advances: Mapped[int] = mapped_column(Integer, nullable=False)
+    declines: Mapped[int] = mapped_column(Integer, nullable=False)
+    pct_above_50sma: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    pct_above_200sma: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    spy_rvol: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    spy_rvol_is_intraday: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default='false')
+    spy_rvol_cutoff_label: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    spy_close_range_pos: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    spy_ret_1d_pct: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    iwm_ret_1d_pct: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    vix_level: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    osc_10d_min: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    recovery_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default='false')
+    recovery_score: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default='0')
+    recovery_verdict: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    recovery_activation_reasons: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
+    recovery_checks: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
+
+
+class MarketBreadthDaily(Base):
+    __tablename__ = 'market_breadth_daily'
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    bar_date: Mapped[datetime.date] = mapped_column(Date, unique=True, nullable=False, index=True)
+    cramer_proxy_pct: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    mcclellan_osc: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    rana: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    advances: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    declines: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    pct_above_50sma: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    pct_above_200sma: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    updated_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

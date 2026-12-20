@@ -26,6 +26,7 @@ from auth import get_current_user, get_or_create_user_record
 from csv_parser import ASSET_CASH, ASSET_EQUITY, ASSET_OPTION
 from database import SessionLocal
 from fundamentals_service import FundamentalsService
+from market_breadth_service import MarketBreadthService
 from market_data_service import (
     DEFAULT_MAX_AGE_MINUTES,
     EASTERN_TZ,
@@ -96,6 +97,8 @@ from ui_components import (
     format_market_value_cell,
     format_price_cell,
     format_quant_rating_cell,
+    render_breadth_scan_button,
+    render_market_regime_strip,
     render_sidebar,
 )
 
@@ -288,62 +291,6 @@ def _get_cached_market_regime(
         "fetched_at": fetched_at,
     }
     return regime
-
-
-def _render_market_regime_strip(regime: MarketRegimeSnapshot) -> None:
-    """Render the compact Market Regime Context Strip (SPY, ^VIX, IWM vs. SPY)."""
-    if not regime.is_available:
-        st.caption("ℹ️ Market Regime Context (`SPY`, `IWM`, `^VIX`) temporarily unavailable.")
-        return
-
-    spy_val = _fmt_currency(regime.spy_price)
-    spy_1d = f"{regime.spy_ret_1d_pct:+.2f}% 1d" if regime.spy_ret_1d_pct is not None else "—"
-    spy_20d = f"{regime.spy_ret_20d_pct:+.1f}% 20d" if regime.spy_ret_20d_pct is not None else "—"
-
-    vix_val = f"{regime.vix_level:.2f}" if regime.vix_level is not None else "—"
-    vix_5d = (
-        f"5d change: {regime.vix_5d_change_pct:+.1f}%"
-        if regime.vix_5d_change_pct is not None
-        else "5d change: —"
-    )
-    vix_tag = ""
-    if regime.vix_level is not None:
-        if regime.vix_level >= 25.0:
-            vix_tag = " · 🔴 Elevated"
-        elif regime.vix_level >= 18.0:
-            vix_tag = " · 🟡 Watchful"
-        else:
-            vix_tag = " · 🟢 Calm"
-
-    iwm_20d = (
-        f"IWM vs SPY 20d: {regime.iwm_vs_spy_20d_pct:+.1f}%"
-        if regime.iwm_vs_spy_20d_pct is not None
-        else "IWM vs SPY: —"
-    )
-    ts_txt = format_et_timestamp(regime.fetched_at) if regime.fetched_at else "—"
-
-    strip_html = "".join(
-        [
-            '<div class="regime-strip">',
-            '<div class="regime-item">',
-            '<span class="regime-label">Market Regime · SPY</span>',
-            f'<span class="regime-value">{html.escape(regime.spy_trend_label)}</span>',
-            f'<span class="regime-sub">SPY {html.escape(spy_val)} ({html.escape(spy_1d)} · {html.escape(spy_20d)})</span>',
-            "</div>",
-            '<div class="regime-item">',
-            '<span class="regime-label">Volatility · ^VIX</span>',
-            f'<span class="regime-value">{html.escape(vix_val)}{html.escape(vix_tag)}</span>',
-            f'<span class="regime-sub">{html.escape(vix_5d)}</span>',
-            "</div>",
-            '<div class="regime-item">',
-            '<span class="regime-label">Breadth · IWM vs. SPY</span>',
-            f'<span class="regime-value">{html.escape(regime.breadth_label)}</span>',
-            f'<span class="regime-sub">{html.escape(iwm_20d)} · Updated {html.escape(ts_txt)}</span>',
-            "</div>",
-            "</div>",
-        ]
-    )
-    st.markdown(strip_html, unsafe_allow_html=True)
 
 
 def _format_tax_label(tax_treatment: Optional[str]) -> str:
@@ -1226,7 +1173,30 @@ try:
         force_refresh=force_refresh_all,
         sector_etfs=needed_sector_etfs,
     )
-    _render_market_regime_strip(market_regime)
+    breadth_flash = st.session_state.pop("breadth_scan_flash", None)
+    if breadth_flash:
+        b_level, b_msg = breadth_flash
+        if b_level == "success":
+            st.success(escape_md_dollars(b_msg))
+        elif b_level == "info":
+            st.info(escape_md_dollars(b_msg))
+        else:
+            st.warning(escape_md_dollars(b_msg))
+
+    breadth_snapshot = MarketBreadthService(session).get_latest_snapshot()
+    render_market_regime_strip(market_regime, breadth_snapshot)
+    if not breadth_snapshot.is_available:
+        pb_c1, pb_c2 = st.columns([4.2, 1.3])
+        with pb_c1:
+            st.caption(
+                f"⚠️ {breadth_snapshot.stale_reason or 'S&P 500 Market Breadth data is not yet scanned.'}"
+            )
+        with pb_c2:
+            render_breadth_scan_button(
+                session,
+                key="portfolio_run_breadth_scan",
+                button_type="primary",
+            )
 
     # Dismissible Portfolio-Wide Tier 1 / Tier 2 / Tier 3 Guardrail Warning Summary
     flagged_by_tier: Dict[int, List[str]] = {1: [], 2: [], 3: []}

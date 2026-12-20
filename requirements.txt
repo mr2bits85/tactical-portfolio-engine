@@ -6,6 +6,7 @@ streamlit>=1.35.0
 pandas>=2.2.0
 numpy>=1.26.0
 openpyxl>=3.1.0
+lxml>=5.0.0
 
 # Market data & timezone support
 yfinance>=0.2.40

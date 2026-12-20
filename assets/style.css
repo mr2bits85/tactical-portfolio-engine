@@ -1229,10 +1229,152 @@ h1, h2, h3 {
     border-left-color: #d97706;
 }
 
+/* Part 3: Market Breadth Regime Strip Tones, Deploy Banners & Recovery Scorecard */
+.regime-item.tone-oversold {
+    border-left: 4px solid #16a34a;
+    background-color: #f0fdf4;
+}
+
+.regime-item.tone-overbought {
+    border-left: 4px solid #dc2626;
+    background-color: #fef2f2;
+}
+
+.regime-item.tone-neutral {
+    border-left: 4px solid #64748b;
+}
+
+.regime-item.tone-stale {
+    border-left: 4px solid #d97706;
+    background-color: #fffbeb;
+}
+
+.breadth-banner-oversold {
+    background-color: #f0fdf4;
+    border: 1px solid #86efac;
+    border-left: 5px solid #16a34a;
+    border-radius: 0.5rem;
+    padding: 0.65rem 0.95rem;
+    margin-bottom: 0.85rem;
+    color: #14532d;
+    font-size: 0.88rem;
+}
+
+.breadth-banner-overbought {
+    background-color: #fffbeb;
+    border: 1px solid #fcd34d;
+    border-left: 5px solid #dc2626;
+    border-radius: 0.5rem;
+    padding: 0.65rem 0.95rem;
+    margin-bottom: 0.85rem;
+    color: #7f1d1d;
+    font-size: 0.88rem;
+}
+
+.breadth-banner-meta {
+    display: block;
+    margin-top: 0.22rem;
+    font-size: 0.77rem;
+    color: #475569;
+}
+
+.recovery-banner-standby {
+    background-color: #f0fdf4;
+    border: 1px solid #bbf7d0;
+    border-left: 4px solid #16a34a;
+    border-radius: 0.5rem;
+    padding: 0.65rem 0.95rem;
+    color: #166534;
+    font-size: 0.88rem;
+}
+
+.recovery-banner-good {
+    background-color: #f0fdf4;
+    border: 1px solid #86efac;
+    border-left: 5px solid #16a34a;
+    border-radius: 0.5rem;
+    padding: 0.75rem 1.0rem;
+    margin-bottom: 0.55rem;
+    color: #14532d;
+}
+
+.recovery-banner-warn {
+    background-color: #fffbeb;
+    border: 1px solid #fcd34d;
+    border-left: 5px solid #d97706;
+    border-radius: 0.5rem;
+    padding: 0.75rem 1.0rem;
+    margin-bottom: 0.55rem;
+    color: #78350f;
+}
+
+.recovery-banner-urgent {
+    background-color: #fef2f2;
+    border: 1px solid #fca5a5;
+    border-left: 5px solid #dc2626;
+    border-radius: 0.5rem;
+    padding: 0.75rem 1.0rem;
+    margin-bottom: 0.55rem;
+    color: #7f1d1d;
+}
+
+.recovery-check-row {
+    display: grid;
+    grid-template-columns: 82px 190px 72px 1fr;
+    align-items: center;
+    gap: 0.55rem;
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 0.42rem;
+    padding: 0.42rem 0.7rem;
+    margin-bottom: 0.3rem;
+    font-size: 0.83rem;
+}
+
+.recovery-status-pill {
+    text-align: center;
+    font-size: 0.71rem;
+    font-weight: 700;
+    padding: 0.14rem 0.42rem;
+    border-radius: 9999px;
+    white-space: nowrap;
+}
+
+.recovery-status-pill.chk-met {
+    background-color: #dcfce7;
+    color: #166534;
+}
+
+.recovery-status-pill.chk-partial {
+    background-color: #fef3c7;
+    color: #92400e;
+}
+
+.recovery-status-pill.chk-not-met {
+    background-color: #f1f5f9;
+    color: #64748b;
+}
+
+.recovery-check-name {
+    font-weight: 600;
+    color: #0f172a;
+}
+
+.recovery-check-pts {
+    font-weight: 700;
+    color: #334155;
+    font-variant-numeric: tabular-nums;
+}
+
+.recovery-check-detail {
+    color: #475569;
+}
+
 @media (max-width: 900px) {
     .regime-strip,
     .zone-strip,
-    .action-plan-grid {
+    .action-plan-grid,
+    .recovery-check-row {
         grid-template-columns: 1fr;
     }
 }

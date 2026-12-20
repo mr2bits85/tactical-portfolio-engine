@@ -35,6 +35,7 @@ from fundamentals_service import (
     FundamentalsService,
     resolve_target_price,
 )
+from market_breadth_service import MarketBreadthService
 from market_data_service import DEFAULT_MAX_AGE_MINUTES, EASTERN_TZ, MarketDataService, PriceQuote
 from models import BrokerageAccounts, PortfolioSnapshots
 from portfolio_strategy_service import (
@@ -83,6 +84,7 @@ from ui_components import (
     escape_md_dollars,
     format_fetched_cell,
     format_price_cell,
+    render_deploy_breadth_banner,
     render_sidebar,
 )
 
@@ -460,9 +462,14 @@ try:
 
     strategy_service = PortfolioStrategyService(session)
     market_service = MarketDataService(session)
+    breadth_service = MarketBreadthService(session)
     quant_service = QuantRatingsService(session)
     fundamentals_service = FundamentalsService(session)
     guardrail_overrides = SecurityGuardrailService(session).get_override_map()
+
+    # Subtle contextual Oscillator extreme banner (0 API calls; does not alter opportunity scores)
+    breadth_snapshot = breadth_service.get_latest_snapshot()
+    render_deploy_breadth_banner(breadth_snapshot)
 
     # 1. Load user's accounts + Cash (SPAXX) balances + held equity symbols
     acct_rows = session.execute(

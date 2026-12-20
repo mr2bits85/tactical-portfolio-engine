@@ -33,6 +33,7 @@ from auth import get_current_user, get_or_create_user_record
 from csv_parser import ASSET_CASH, ASSET_EQUITY, ASSET_OPTION
 from database import SessionLocal
 from fundamentals_service import FundamentalsService, resolve_target_price
+from market_breadth_service import MarketBreadthService
 from market_data_service import DEFAULT_MAX_AGE_MINUTES, EASTERN_TZ, MarketDataService, PriceQuote
 from models import BrokerageAccounts, PortfolioSnapshots
 from portfolio_strategy_service import (
@@ -81,7 +82,11 @@ from tqqq_service import (
     TqqqManagerService,
 )
 from ui_components import (
+    escape_md_dollars,
     format_et_timestamp,
+    render_breadth_deep_dive,
+    render_breadth_scan_button,
+    render_market_regime_strip,
     render_price_metric,
     render_sidebar,
 )
@@ -335,10 +340,24 @@ with hdr_c2:
 session = SessionLocal()
 try:
     market_service = MarketDataService(session)
+    breadth_service = MarketBreadthService(session)
     quant_service = QuantRatingsService(session)
     strategy_service = PortfolioStrategyService(session)
     fundamentals_service = FundamentalsService(session)
     guardrail_overrides = SecurityGuardrailService(session).get_override_map()
+
+    breadth_flash = st.session_state.pop("breadth_scan_flash", None)
+    if breadth_flash:
+        b_level, b_msg = breadth_flash
+        if b_level == "success":
+            st.success(escape_md_dollars(b_msg))
+        elif b_level == "info":
+            st.info(escape_md_dollars(b_msg))
+        else:
+            st.warning(escape_md_dollars(b_msg))
+
+    # Instant 0-API-call Postgres read for cached S&P 500 Market Breadth Oscillator
+    breadth_snapshot = breadth_service.get_latest_snapshot()
 
     current_user_id: Optional[int] = None
     if current_user and isinstance(current_user, dict) and current_user.get("email"):
@@ -823,40 +842,28 @@ try:
     # Section 2: Market Regime & Live Anchors
     # ==========================================================
     st.markdown("---")
-    st.subheader("🌐 Market Regime & Live Anchors")
-
-    if market_regime.is_available:
-        spy_20d = f"{market_regime.spy_ret_20d_pct:+.1f}% (20d)" if market_regime.spy_ret_20d_pct is not None else "—"
-        vix_txt = f"{market_regime.vix_level:.1f}" if market_regime.vix_level is not None else "—"
-        vix_5d = f" ({market_regime.vix_5d_change_pct:+.1f}% 5d)" if market_regime.vix_5d_change_pct is not None else ""
-        iwm_20d = f"{market_regime.iwm_vs_spy_20d_pct:+.1f}% vs SPY (20d)" if market_regime.iwm_vs_spy_20d_pct is not None else "—"
-        regime_html = "".join(
-            [
-                '<div class="regime-strip">',
-                '<div class="regime-box">',
-                '<span class="regime-label">SPY Trend</span>',
-                f'<span class="regime-val">{html.escape(market_regime.spy_trend_label)}</span>',
-                f'<span class="regime-sub">{html.escape(spy_20d)}</span>',
-                "</div>",
-                '<div class="regime-box">',
-                '<span class="regime-label">VIX Volatility</span>',
-                f'<span class="regime-val">{html.escape(vix_txt)}</span>',
-                f'<span class="regime-sub">{html.escape(vix_5d.strip() or "CBOE Volatility Index")}</span>',
-                "</div>",
-                '<div class="regime-box">',
-                '<span class="regime-label">Market Breadth (IWM vs SPY)</span>',
-                f'<span class="regime-val">{html.escape(market_regime.breadth_label)}</span>',
-                f'<span class="regime-sub">{html.escape(iwm_20d)}</span>',
-                "</div>",
-                "</div>",
-            ]
+    mr_hdr_col, mr_btn_col = st.columns([4.0, 1.3])
+    with mr_hdr_col:
+        st.subheader("🌐 Market Regime & Live Anchors")
+    with mr_btn_col:
+        render_breadth_scan_button(
+            session,
+            key="dashboard_run_breadth_scan",
+            button_type="primary" if not breadth_snapshot.is_available else "secondary",
         )
-        st.markdown(regime_html, unsafe_allow_html=True)
+
+    render_market_regime_strip(market_regime, breadth_snapshot)
 
     anchor_cols = st.columns(len(ANCHOR_SYMBOLS))
     for col, sym in zip(anchor_cols, ANCHOR_SYMBOLS):
         with col:
             render_price_metric(sym, all_quotes.get(sym))
+
+    with st.expander(
+        "📊 Market Breadth Deep Dive (Oscillator Chart, Internals & Recovery Scorecard)",
+        expanded=False,
+    ):
+        render_breadth_deep_dive(breadth_snapshot)
 
     # ==========================================================
     # Section 3: Portfolio Health & Allocation Snapshot
