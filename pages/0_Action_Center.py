@@ -19,12 +19,14 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from auth import get_current_user, get_or_create_user_record
 from csv_parser import ASSET_EQUITY, ASSET_OPTION
 from database import SessionLocal
+from fundamentals_service import FundamentalsService
 from market_data_service import EASTERN_TZ, MarketDataService, PriceQuote
 from models import BrokerageAccounts, PortfolioSnapshots
 from portfolio_strategy_service import (
     ACK_ACTIVE,
     ACK_NEEDS_UPDATE,
     BUCKET_CORE,
+    BUCKET_DO_NOT_TRADE,
     BUCKET_MOMENTUM,
     BUCKET_UNASSIGNED,
     DEDICATED_MANAGER_SYMBOLS,
@@ -43,8 +45,14 @@ from portfolio_strategy_service import (
     evaluate_pass1_quality,
     evaluate_pass2_technicals,
     evaluate_pass3_account_execution,
+    resolve_sector_etf,
 )
 from quant_ratings_service import QuantRatingsService
+from security_guardrails import (
+    FLAG_LEVERAGED_ETF,
+    SecurityGuardrailService,
+    classify_security,
+)
 from tqqq_service import (
     TIER_BEARISH,
     TIER_BULLISH,
@@ -153,30 +161,78 @@ def _aggregate_equity_positions(equity_rows: List[Any]) -> Dict[str, Dict[str, A
 def _get_cached_market_regime(
     market_service: MarketDataService,
     force_refresh: bool,
+    sector_etfs: Optional[List[str]] = None,
 ) -> MarketRegimeSnapshot:
-    """Reuse daily SPY/IWM/^VIX Market Regime snapshot shared with Portfolio."""
+    """Reuse daily SPY/IWM/^VIX + SPDR Sector ETF Market Regime snapshot shared with Portfolio."""
     today_et = datetime.now(timezone.utc).astimezone(EASTERN_TZ).strftime("%Y-%m-%d")
+    requested_etfs = sorted({(e or "").strip().upper() for e in (sector_etfs or []) if e and str(e).strip()})
     cache_key = "market_regime_cache_v1"
     cached = st.session_state.get(cache_key)
-    if cached is not None and not force_refresh and cached.get("date") == today_et:
-        return cached["regime"]
 
+    if cached is not None and not force_refresh and cached.get("date") == today_et:
+        cached_etfs = set(cached.get("sector_etfs") or set())
+        missing_etfs = [e for e in requested_etfs if e not in cached_etfs]
+        if not missing_etfs:
+            return cached["regime"]
+        raw_dfs = dict(cached.get("raw_dfs") or {})
+        if raw_dfs:
+            extra_res = market_service.get_historical_data_batch(
+                missing_etfs,
+                period="3mo",
+                interval="1d",
+                broker_name=None,
+            )
+            for etf in missing_etfs:
+                r = extra_res.get(etf)
+                if r and r.is_available:
+                    raw_dfs[etf] = r.data
+            all_etfs = cached_etfs | set(missing_etfs)
+            sector_dfs = {e: raw_dfs[e] for e in all_etfs if e in raw_dfs}
+            regime = compute_market_regime(
+                spy_df=raw_dfs.get("SPY"),
+                iwm_df=raw_dfs.get("IWM"),
+                vix_df=raw_dfs.get("^VIX"),
+                fetched_at=cached.get("fetched_at"),
+                sector_dfs=sector_dfs,
+            )
+            st.session_state[cache_key] = {
+                "date": today_et,
+                "regime": regime,
+                "sector_etfs": all_etfs,
+                "raw_dfs": raw_dfs,
+                "fetched_at": cached.get("fetched_at"),
+            }
+            return regime
+
+    symbols_to_fetch = ["SPY", "IWM", "^VIX"] + [e for e in requested_etfs if e not in ("SPY", "IWM", "^VIX")]
     batch_res = market_service.get_historical_data_batch(
-        ["SPY", "IWM", "^VIX"],
+        symbols_to_fetch,
         period="2y",
         interval="1d",
         broker_name=None,
     )
+    raw_dfs = {
+        sym: res.data
+        for sym, res in batch_res.items()
+        if res is not None and res.is_available and res.data is not None
+    }
     spy_res = batch_res.get("SPY")
-    iwm_res = batch_res.get("IWM")
-    vix_res = batch_res.get("^VIX")
+    fetched_at = spy_res.fetched_at if spy_res else None
+    sector_dfs = {e: raw_dfs[e] for e in requested_etfs if e in raw_dfs}
     regime = compute_market_regime(
-        spy_df=spy_res.data if (spy_res and spy_res.is_available) else None,
-        iwm_df=iwm_res.data if (iwm_res and iwm_res.is_available) else None,
-        vix_df=vix_res.data if (vix_res and vix_res.is_available) else None,
-        fetched_at=spy_res.fetched_at if spy_res else None,
+        spy_df=raw_dfs.get("SPY"),
+        iwm_df=raw_dfs.get("IWM"),
+        vix_df=raw_dfs.get("^VIX"),
+        fetched_at=fetched_at,
+        sector_dfs=sector_dfs,
     )
-    st.session_state[cache_key] = {"date": today_et, "regime": regime}
+    st.session_state[cache_key] = {
+        "date": today_et,
+        "regime": regime,
+        "sector_etfs": set(requested_etfs),
+        "raw_dfs": raw_dfs,
+        "fetched_at": fetched_at,
+    }
     return regime
 
 
@@ -410,11 +466,46 @@ try:
                 core_symbols.append(sym)
             elif cat == BUCKET_MOMENTUM:
                 momentum_symbols.append(sym)
+            elif cat == BUCKET_DO_NOT_TRADE:
+                # Quietly excluded from Action Center & daily OHLCV fetches
+                continue
             else:
                 unassigned_symbols.append(sym)
 
         assigned_symbols = core_symbols + momentum_symbols
-        market_regime = _get_cached_market_regime(market_service, force_refresh=force_refresh_all)
+        quant_ratings = (
+            quant_service.get_ratings(assigned_symbols, broker_name="Fidelity")
+            if assigned_symbols
+            else {}
+        )
+        # Cache-only batch read (0 Yahoo Finance API calls!)
+        cached_fundamentals = (
+            FundamentalsService(session).get_fundamentals_batch(
+                assigned_symbols,
+                broker_name="Fidelity",
+                auto_fetch_missing=False,
+            )
+            if assigned_symbols
+            else {}
+        )
+        guardrail_overrides = SecurityGuardrailService(session).get_override_map()
+
+        needed_sector_etfs: List[str] = []
+        for sym in assigned_symbols:
+            f_s = cached_fundamentals.get(sym)
+            q_s = quant_ratings.get(sym)
+            etf = resolve_sector_etf(
+                sector=f_s.sector if (f_s and f_s.is_available) else None,
+                sector_industry=q_s.sector_industry if q_s else None,
+            )
+            if etf and etf not in needed_sector_etfs:
+                needed_sector_etfs.append(etf)
+
+        market_regime = _get_cached_market_regime(
+            market_service,
+            force_refresh=force_refresh_all,
+            sector_etfs=needed_sector_etfs,
+        )
 
         live_quotes = (
             market_service.get_quotes(
@@ -423,11 +514,6 @@ try:
                 force_refresh=force_refresh_all,
                 auto_fetch_missing=True,
             )
-            if assigned_symbols
-            else {}
-        )
-        quant_ratings = (
-            quant_service.get_ratings(assigned_symbols, broker_name="Fidelity")
             if assigned_symbols
             else {}
         )
@@ -491,6 +577,7 @@ try:
             quote = live_quotes.get(sym)
             live_p = quote.price if (quote is not None and quote.is_available) else None
             q_res = quant_ratings.get(sym)
+            f_snap = cached_fundamentals.get(sym)
             tech = all_technicals.get(sym)
             conv = user_convictions.get(sym)
             t_status, t_guardrail, t_decided_at = user_thesis_decisions.get(sym, (None, None, None))
@@ -502,6 +589,7 @@ try:
                 quant_rating_result=q_res,
                 market_regime=market_regime,
                 conviction=conv,
+                fundamentals=f_snap,
             )
             pass2 = evaluate_pass2_technicals(
                 symbol=sym,
@@ -517,6 +605,8 @@ try:
                 thesis_status=t_status,
                 thesis_guardrail_price=t_guardrail,
                 thesis_decided_at=t_decided_at,
+                pass1=pass1,
+                fundamentals=f_snap,
             )
             acct_plans = [
                 evaluate_pass3_account_execution(
@@ -532,6 +622,7 @@ try:
                     thesis_status=t_status,
                     thesis_guardrail_price=t_guardrail,
                     thesis_decided_at=t_decided_at,
+                    fundamentals=f_snap,
                 )
                 for ap_in in pos.get("account_positions", [])
             ]
@@ -607,8 +698,19 @@ try:
             quote = live_quotes.get(sym)
             live_p = quote.price if (quote is not None and quote.is_available) else None
             q_res = quant_ratings.get(sym)
+            f_snap = cached_fundamentals.get(sym)
             tech = all_technicals.get(sym)
             conv = user_convictions.get(sym)
+            g_res = classify_security(
+                symbol=sym,
+                name=(q_res.name if q_res and q_res.name else pos.get("description")),
+                asset_class=(q_res.asset_class if q_res else None),
+                sector_industry=(q_res.sector_industry if q_res else None),
+                market_cap=(q_res.market_cap if q_res else None),
+                summary_flags=(f_snap.summary_risk_flags if f_snap and f_snap.is_available else None),
+                override=guardrail_overrides.get(sym),
+            )
+            is_lev = FLAG_LEVERAGED_ETF in g_res.flags
 
             pass1 = evaluate_pass1_quality(
                 symbol=sym,
@@ -617,6 +719,7 @@ try:
                 quant_rating_result=q_res,
                 market_regime=market_regime,
                 conviction=conv,
+                fundamentals=f_snap,
             )
             pass2 = evaluate_pass2_technicals(
                 symbol=sym,
@@ -635,6 +738,8 @@ try:
                     pass2=pass2,
                     quant_rating_result=q_res,
                     market_regime=market_regime,
+                    is_leveraged=is_lev,
+                    fundamentals=f_snap,
                 )
                 ack_row = active_mom_acct_acks.get((sym, ap.account_id)) or active_mom_acct_acks.get((sym, None))
                 ack_eval = evaluate_acknowledgement_state(

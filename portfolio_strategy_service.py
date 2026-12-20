@@ -38,32 +38,84 @@ from quant_ratings_service import QuantRatingResult
 
 BUCKET_CORE: str = "Core"
 BUCKET_MOMENTUM: str = "Momentum"
+BUCKET_DO_NOT_TRADE: str = "Do Not Trade"
 BUCKET_UNASSIGNED: str = "Unassigned"
-ASSIGNABLE_BUCKETS: Tuple[str, ...] = (BUCKET_UNASSIGNED, BUCKET_CORE, BUCKET_MOMENTUM)
+ASSIGNABLE_BUCKETS: Tuple[str, ...] = (
+    BUCKET_UNASSIGNED,
+    BUCKET_CORE,
+    BUCKET_MOMENTUM,
+    BUCKET_DO_NOT_TRADE,
+)
 
 # Symbols managed by a dedicated strategy page rather than Core/Momentum
 DEDICATED_MANAGER_SYMBOLS = frozenset({"TQQQ"})
 
-# Core strategy thresholds
-CORE_REVIEW_DRAWDOWN_PCT: float = 20.0      # Flag Thesis Review at -20%+ off 52W High
-CORE_MIN_QUANT_RATING: float = 2.5          # Flag Thesis Review if fresh Quant Rating < 2.5
-CORE_TRIM_STRETCH_PCT: float = 25.0         # Optional trim notice if > +25% above 50 SMA...
-CORE_TRIM_RSI_THRESHOLD: float = 75.0       # ...AND RSI(14) > 75
-CORE_DIP_UPPER_MULT: float = 0.90           # Fallback Buy Zone upper (-10% off 52W High)
-CORE_DIP_LOWER_MULT: float = 0.85           # Fallback Buy Zone lower (-15% off 52W High)
+# Core strategy thresholds (Bundle C: Market- & Sector-Aware)
+CORE_REVIEW_DRAWDOWN_PCT: float = 25.0          # Relative-strength-gated drawdown review (-25% when lagging SPY/Sector)
+CORE_CATASTROPHIC_DRAWDOWN_PCT: float = 35.0    # Always triggers Thesis Review regardless of SPY/Sector
+CORE_MIN_QUANT_RATING: float = 2.5              # Flag Thesis Review if fresh Quant Rating < 2.5
+CORE_MIN_WALL_STREET_RATING: float = 2.8        # Flag Thesis Review if Wall Street consensus < 2.8 (with >= 5 analysts)
+CORE_RS_LAG_TRIGGER_PCT: float = -5.0           # Company-specific RS lag threshold vs SPY
+CORE_TRIM_STRETCH_PCT: float = 25.0             # Optional trim notice if > +25% above 50 SMA...
+CORE_TRIM_RSI_THRESHOLD: float = 75.0           # ...AND RSI(14) > 75
+CORE_DIP_UPPER_MULT: float = 0.90               # Fallback Buy Zone upper (-10% off 52W High)
+CORE_DIP_LOWER_MULT: float = 0.85               # Fallback Buy Zone lower (-15% off 52W High)
 
 # Quant Rating pastel badge thresholds (official Seeking Alpha defaults; tunable)
-QUANT_BUY_THRESHOLD: float = 3.5            # > 3.5 -> Buy (pastel green)
-QUANT_SELL_THRESHOLD: float = 2.0           # < 2.0 -> Sell (pastel red); 2.0–3.5 -> Hold (pastel yellow)
+QUANT_BUY_THRESHOLD: float = 3.5                # > 3.5 -> Buy (pastel green)
+QUANT_SELL_THRESHOLD: float = 2.0               # < 2.0 -> Sell (pastel red); 2.0–3.5 -> Hold (pastel yellow)
 
-# Momentum strategy thresholds (adapted from logic_rules.py for scaled stops & present-tense plans)
-MOMENTUM_BASE_HARD_STOP_PCT: float = 8.0
-MOMENTUM_LEVERAGED_HARD_STOP_PCT: float = 12.0
-MOMENTUM_ATR_MULTIPLIER: float = 1.5
+# Momentum strategy default thresholds (Standard / Not Rated leash; scaled by Conviction 1–5 in Bundle C)
+MOMENTUM_BASE_HARD_STOP_PCT: float = 10.0
+MOMENTUM_LEVERAGED_HARD_STOP_PCT: float = 13.0
+MOMENTUM_ATR_MULTIPLIER: float = 2.0
 MOMENTUM_MIN_ADX_ENTRY: float = 20.0
-MOMENTUM_TIER1_GAIN_PCT: float = 15.0       # Profit Ratchet: max(10%, 1.5x ATR) or MACD cross max(5%, 1.5x ATR)
-MOMENTUM_TIER2_GAIN_PCT: float = 30.0       # Strong Runner:  max(8%, 1.5x ATR)
-MOMENTUM_TIER3_GAIN_PCT: float = 50.0       # Rocket Ride:    max(6%, 1.5x ATR)
+MOMENTUM_TIER1_GAIN_PCT: float = 20.0           # Profit Ratchet (Standard): +20% -> 12% trail (min 2.0x ATR)
+MOMENTUM_TIER2_GAIN_PCT: float = 40.0           # Strong Runner (Standard):  +40% -> 10% trail (min 2.0x ATR)
+MOMENTUM_TIER3_GAIN_PCT: float = 70.0           # Rocket Ride (Standard):    +70% -> 8% trail (min 2.0x ATR)
+
+# GICS Sector -> SPDR Sector ETF benchmark map (Bundle C)
+SECTOR_TO_ETF: Dict[str, str] = {
+    "technology": "XLK",
+    "information technology": "XLK",
+    "financial services": "XLF",
+    "financials": "XLF",
+    "healthcare": "XLV",
+    "health care": "XLV",
+    "energy": "XLE",
+    "industrials": "XLI",
+    "consumer cyclical": "XLY",
+    "consumer discretionary": "XLY",
+    "consumer defensive": "XLP",
+    "consumer staples": "XLP",
+    "utilities": "XLU",
+    "basic materials": "XLB",
+    "materials": "XLB",
+    "real estate": "XLRE",
+    "communication services": "XLC",
+}
+
+_INDUSTRY_SECTOR_KEYWORDS: Tuple[Tuple[Tuple[str, ...], str], ...] = (
+    (("semiconductor", "software", "hardware", "it services", "electronic", "cyber", "tech"), "XLK"),
+    (("bank", "insurance", "asset management", "capital market", "fintech", "financial"), "XLF"),
+    (("biotech", "pharma", "health", "medical", "life sciences", "hospital"), "XLV"),
+    (("oil", "gas", "energy", "coal", "midstream", "refining"), "XLE"),
+    (("aerospace", "defense", "machinery", "airline", "railroad", "construction", "industrial", "logistics"), "XLI"),
+    (("retail", "auto", "hotel", "restaurant", "apparel", "homebuilding", "leisure", "cruise"), "XLY"),
+    (("beverage", "food", "household", "tobacco", "grocery", "personal products"), "XLP"),
+    (("utilit", "electric", "water"), "XLU"),
+    (("chemical", "metal", "mining", "gold", "steel", "copper", "paper", "material"), "XLB"),
+    (("reit", "real estate"), "XLRE"),
+    (("telecom", "media", "entertainment", "interactive", "broadcast", "wireless"), "XLC"),
+)
+
+_GRADE_TO_SCORE: Dict[str, float] = {
+    "A+": 5.0, "A": 4.7, "A-": 4.3,
+    "B+": 4.0, "B": 3.7, "B-": 3.3,
+    "C+": 3.0, "C": 2.7, "C-": 2.3,
+    "D+": 2.0, "D": 1.7, "D-": 1.3,
+    "F": 1.0,
+}
 
 # Falling knife filter (shared across Core, Momentum, and future Watchlists)
 FALLING_KNIFE_SLOPE_PCT: float = -5.0       # 10-day 50 SMA slope < -5%
@@ -173,6 +225,96 @@ class MarketRegimeSnapshot:
     breadth_label: str
     fetched_at: Optional[datetime]
     is_available: bool
+    sector_ret_20d: Optional[Dict[str, float]] = None
+
+
+@dataclass(frozen=True)
+class MomentumLeashProfile:
+    """Conviction-scaled stop & profit-ratchet leash profile for Momentum holdings."""
+
+    tier_name: str               # 'Wide', 'Standard', 'Tight'
+    badge_label: str             # e.g., 'Wide Leash (2.5×ATR)'
+    base_hard_stop_pct: float
+    atr_multiplier: float
+    tier1_gain_pct: float
+    tier1_trail_pct: float
+    tier2_gain_pct: float
+    tier2_trail_pct: float
+    tier3_gain_pct: float
+    tier3_trail_pct: float
+    macd_hair_trigger: bool
+    macd_trail_pct: float
+
+
+def resolve_sector_etf(
+    sector: Optional[str] = None,
+    sector_industry: Optional[str] = None,
+) -> Optional[str]:
+    """Map a Yahoo GICS sector or Seeking Alpha industry string to its SPDR Sector ETF."""
+    if sector:
+        clean_s = sector.strip().lower()
+        if clean_s in SECTOR_TO_ETF:
+            return SECTOR_TO_ETF[clean_s]
+    if sector_industry:
+        low = sector_industry.strip().lower()
+        if low in SECTOR_TO_ETF:
+            return SECTOR_TO_ETF[low]
+        for keywords, etf in _INDUSTRY_SECTOR_KEYWORDS:
+            if any(kw in low for kw in keywords):
+                return etf
+    return None
+
+
+def get_momentum_leash_profile(
+    conviction_score: Optional[int] = None,
+    is_leveraged: bool = False,
+) -> MomentumLeashProfile:
+    """Return volatility-adjusted, conviction-scaled Momentum stop & ratchet rules."""
+    lev_pad = 3.0 if is_leveraged else 0.0
+    if conviction_score is not None and conviction_score >= 4:
+        return MomentumLeashProfile(
+            tier_name="Wide",
+            badge_label=f"Wide Leash (Conv {conviction_score}/5 · 2.5×ATR)",
+            base_hard_stop_pct=12.0 + lev_pad,
+            atr_multiplier=2.5,
+            tier1_gain_pct=25.0,
+            tier1_trail_pct=14.0,
+            tier2_gain_pct=50.0,
+            tier2_trail_pct=11.0,
+            tier3_gain_pct=80.0,
+            tier3_trail_pct=9.0,
+            macd_hair_trigger=False,
+            macd_trail_pct=11.0,
+        )
+    if conviction_score is not None and conviction_score <= 2:
+        return MomentumLeashProfile(
+            tier_name="Tight",
+            badge_label=f"Tight Leash (Conv {conviction_score}/5 · 1.5×ATR)",
+            base_hard_stop_pct=7.0 + lev_pad,
+            atr_multiplier=1.5,
+            tier1_gain_pct=15.0,
+            tier1_trail_pct=9.0,
+            tier2_gain_pct=30.0,
+            tier2_trail_pct=7.0,
+            tier3_gain_pct=50.0,
+            tier3_trail_pct=6.0,
+            macd_hair_trigger=True,
+            macd_trail_pct=6.0,
+        )
+    return MomentumLeashProfile(
+        tier_name="Standard",
+        badge_label="Standard Leash (2.0×ATR)",
+        base_hard_stop_pct=10.0 + lev_pad,
+        atr_multiplier=2.0,
+        tier1_gain_pct=20.0,
+        tier1_trail_pct=12.0,
+        tier2_gain_pct=40.0,
+        tier2_trail_pct=10.0,
+        tier3_gain_pct=70.0,
+        tier3_trail_pct=8.0,
+        macd_hair_trigger=True,
+        macd_trail_pct=8.0,
+    )
 
 
 @dataclass(frozen=True)
@@ -212,7 +354,7 @@ class UserThesisDecision:
 
 @dataclass(frozen=True)
 class Pass1QualityResult:
-    """Pass 1: Cost-basis-free Company Quality, RS vs. SPY, and Conviction Divergence."""
+    """Pass 1: Cost-basis-free Multi-Signal Company Quality, RS vs. SPY/Sector, & Conviction Divergence."""
 
     symbol: str
     quality_grade: str
@@ -223,6 +365,12 @@ class Pass1QualityResult:
     conviction: UserConvictionResult
     divergence_warning: Optional[str]
     reasons: Tuple[str, ...] = ()
+    composite_score: Optional[float] = None
+    analyst_consensus_score: Optional[float] = None
+    factor_health_score: Optional[float] = None
+    sector_etf: Optional[str] = None
+    rs_sector_20d_pct: Optional[float] = None
+    rs_sector_label: str = "Unavailable"
 
 
 @dataclass(frozen=True)
@@ -279,6 +427,7 @@ class AccountExecutionPlan:
     trailing_stop_dollars: Optional[float]
     recommended_order_summary: str
     position_plan: str
+    leash_label: str = "Standard Leash (2.0×ATR)"
 
 
 @dataclass(frozen=True)
@@ -343,6 +492,7 @@ class MomentumEvaluation:
     position_plan: str
     forward_add_note: str
     zones: MomentumZones
+    leash_label: str = "Standard Leash (2.0×ATR)"
 
 
 @dataclass(frozen=True)
@@ -703,6 +853,7 @@ def compute_market_regime(
     iwm_df: Optional[pd.DataFrame] = None,
     vix_df: Optional[pd.DataFrame] = None,
     fetched_at: Optional[datetime] = None,
+    sector_dfs: Optional[Dict[str, pd.DataFrame]] = None,
 ) -> MarketRegimeSnapshot:
     """
     Compute lightweight macro context from SPY, IWM, and ^VIX daily bars.
@@ -821,6 +972,20 @@ def compute_market_regime(
         except Exception:
             pass
 
+    sector_ret_20d: Dict[str, float] = {}
+    if sector_dfs:
+        for etf_sym, s_df in sector_dfs.items():
+            if s_df is None or s_df.empty:
+                continue
+            try:
+                s_clean = _normalize_ohlc_df(s_df)
+                if len(s_clean) >= 21:
+                    r20 = _calc_trailing_return_pct(s_clean["Close"], 20)
+                    if r20 is not None:
+                        sector_ret_20d[etf_sym.strip().upper()] = r20
+            except Exception:
+                continue
+
     return MarketRegimeSnapshot(
         spy_price=spy_price,
         spy_sma_50=spy_sma_50,
@@ -836,6 +1001,7 @@ def compute_market_regime(
         breadth_label=breadth_label,
         fetched_at=fetched_at,
         is_available=spy_price is not None,
+        sector_ret_20d=sector_ret_20d if sector_ret_20d else None,
     )
 
 
@@ -929,18 +1095,25 @@ def evaluate_pass1_quality(
     quant_rating_result: Optional[QuantRatingResult] = None,
     market_regime: Optional[MarketRegimeSnapshot] = None,
     conviction: Optional[UserConvictionResult] = None,
+    fundamentals: Optional[object] = None,
 ) -> Pass1QualityResult:
     """
-    Pass 1 (Zero Cost Basis): Evaluate objective Company Quality, Relative Strength vs. SPY,
-    and optional expiring User Conviction (with Anti-Echo-Chamber Divergence Detection).
+    Pass 1 (Zero Cost Basis — Bundle C Multi-Signal Quality Scorecard):
+    Combines four transparent, fail-closed pillars (re-weighted over available data):
+    - 40% Seeking Alpha Quant Rating
+    - 25% Wall Street & SA Analyst Consensus (SA Wall St + Yahoo recommendationMean + SA Analysts)
+    - 15% Fundamental Factor Health (SA Growth, Profitability, EPS Revisions)
+    - 20% Relative Strength vs. SPY & SPDR Sector ETF + 200-Day SMA Structure
+    Plus Anti-Echo-Chamber Divergence Detection against optional 30-day User Conviction.
     """
     sym = (symbol or "").strip().upper()
     conv = conviction if conviction is not None else build_user_conviction(None, None)
 
     tech_ok = technicals is not None and technicals.is_available
     regime_ok = market_regime is not None and market_regime.is_available
+    fund_ok = fundamentals is not None and bool(getattr(fundamentals, "is_available", False))
 
-    # 1. Relative Strength vs. SPY (20d & 60d)
+    # 1. Relative Strength vs. SPY (20d & 60d) + SPDR Sector ETF (20d)
     rs_20d: Optional[float] = None
     rs_60d: Optional[float] = None
     if tech_ok and technicals is not None and regime_ok and market_regime is not None:
@@ -959,47 +1132,199 @@ def evaluate_pass1_quality(
     else:
         rs_label = "In-Line"
 
-    # 2. Objective Quality Signals (Quant + Long-Term Structure + RS vs. SPY)
+    sector_str = getattr(fundamentals, "sector", None) if fund_ok else None
+    sa_ind_str = getattr(quant_rating_result, "sector_industry", None) if quant_rating_result is not None else None
+    sector_etf = resolve_sector_etf(sector=sector_str, sector_industry=sa_ind_str)
+    rs_sector_20d: Optional[float] = None
+    rs_sector_label = "Unavailable"
+    if (
+        sector_etf
+        and tech_ok
+        and technicals is not None
+        and technicals.ret_20d_pct is not None
+        and regime_ok
+        and market_regime is not None
+        and market_regime.sector_ret_20d
+        and sector_etf in market_regime.sector_ret_20d
+    ):
+        rs_sector_20d = technicals.ret_20d_pct - market_regime.sector_ret_20d[sector_etf]
+        if rs_sector_20d >= RS_OUTPERFORM_THRESHOLD_PCT:
+            rs_sector_label = "Outperforming"
+        elif rs_sector_20d <= RS_LAG_THRESHOLD_PCT:
+            rs_sector_label = "Lagging"
+        else:
+            rs_sector_label = "In-Line"
+
+    # 2. Gather All Objective Quality Pillars
     weak_reasons: List[str] = []
     positive_reasons: List[str] = []
 
+    # Pillar 1 (40%): Fresh Seeking Alpha Quant Rating
     quant_ok = (
         quant_rating_result is not None
         and quant_rating_result.is_available
         and quant_rating_result.quant_rating is not None
     )
     quant_score = float(quant_rating_result.quant_rating) if quant_ok and quant_rating_result else None
-
     if quant_score is not None:
         if quant_score < CORE_MIN_QUANT_RATING:
             weak_reasons.append(f"Quant Rating {quant_score:.2f} (< {CORE_MIN_QUANT_RATING:.1f})")
         elif quant_score > QUANT_BUY_THRESHOLD:
             positive_reasons.append(f"Quant Buy ({quant_score:.2f})")
 
+    # Pillar 2 (25%): Wall Street & SA Analyst Consensus Blend
+    analyst_parts: List[Tuple[float, float]] = []  # (score_1_to_5, weight)
+    ws_weak_flag = False
+
+    yf_rec_mean = _safe_float(getattr(fundamentals, "recommendation_mean", None)) if fund_ok else None
+    yf_analyst_cnt = getattr(fundamentals, "analyst_count", None) if fund_ok else None
+    if yf_rec_mean is not None and 1.0 <= yf_rec_mean <= 5.0:
+        # Yahoo recommendationMean: 1.0 = Strong Buy, 5.0 = Strong Sell -> invert to 1..5 where 5 = Strong Buy
+        yf_score = max(1.0, min(5.0, 6.0 - yf_rec_mean))
+        w_yf = 2.0 if (yf_analyst_cnt is not None and yf_analyst_cnt >= 5) else 1.0
+        analyst_parts.append((yf_score, w_yf))
+        if yf_analyst_cnt is not None and yf_analyst_cnt >= 5 and yf_score < CORE_MIN_WALL_STREET_RATING:
+            ws_weak_flag = True
+            weak_reasons.append(f"Wall Street Consensus weak ({yf_score:.2f}/5 across {yf_analyst_cnt} analysts)")
+
+    sa_ws = (
+        float(quant_rating_result.wall_street_rating)
+        if quant_ok and quant_rating_result and quant_rating_result.wall_street_rating is not None
+        else None
+    )
+    if sa_ws is not None and 0 < sa_ws <= 5.0:
+        analyst_parts.append((sa_ws, 1.5))
+        if sa_ws < CORE_MIN_WALL_STREET_RATING and (yf_analyst_cnt is None or yf_analyst_cnt >= 5):
+            if not ws_weak_flag:
+                ws_weak_flag = True
+                weak_reasons.append(f"SA Wall Street Rating weak ({sa_ws:.2f}/5)")
+
+    sa_analysts = (
+        float(quant_rating_result.sa_analyst_rating)
+        if quant_ok and quant_rating_result and quant_rating_result.sa_analyst_rating is not None
+        else None
+    )
+    if sa_analysts is not None and 0 < sa_analysts <= 5.0:
+        analyst_parts.append((sa_analysts, 1.0))
+
+    analyst_consensus_score: Optional[float] = None
+    if analyst_parts:
+        tot_w = sum(w for _, w in analyst_parts)
+        analyst_consensus_score = round(sum(s * w for s, w in analyst_parts) / tot_w, 2)
+        if analyst_consensus_score >= 3.8:
+            positive_reasons.append(f"Analyst Consensus Buy ({analyst_consensus_score:.2f}/5)")
+
+    # Pillar 3 (15%): SA Fundamental Factor Health (Growth, Profitability, EPS Revisions)
+    factor_health_score: Optional[float] = None
+    eps_rev_weak_flag = False
+    q_metrics = (
+        quant_rating_result.metrics
+        if (quant_ok and quant_rating_result and isinstance(quant_rating_result.metrics, dict))
+        else {}
+    )
+    fg = q_metrics.get("factor_grades") if isinstance(q_metrics.get("factor_grades"), dict) else {}
+    if fg:
+        fg_scores = [
+            _GRADE_TO_SCORE[fg[k].upper()]
+            for k in ("growth", "profitability", "eps_revisions")
+            if isinstance(fg.get(k), str) and fg[k].upper() in _GRADE_TO_SCORE
+        ]
+        if fg_scores:
+            factor_health_score = round(sum(fg_scores) / len(fg_scores), 2)
+            if factor_health_score >= 3.8:
+                positive_reasons.append(f"Strong Factor Health ({factor_health_score:.2f}/5)")
+            elif factor_health_score < 2.2:
+                weak_reasons.append(f"Weak Factor Grades ({factor_health_score:.2f}/5)")
+        eps_g = (fg.get("eps_revisions") or "").upper()
+        if eps_g in ("D", "D-", "F") and quant_score is not None and quant_score < 3.0:
+            eps_rev_weak_flag = True
+            weak_reasons.append(f"EPS Revisions grade {eps_g} with Quant {quant_score:.2f}")
+
+    # Pillar 4 (20%): Long-Term Trend & Relative Strength vs. SPY & Sector ETF
     below_200 = False
     deep_drawdown = False
+    catastrophic_dd = False
+    dd_pct: Optional[float] = None
+    trend_rs_components: List[float] = []
+
     if live_price is not None and live_price > 0 and tech_ok and technicals is not None:
         if technicals.sma_200 is not None:
             if live_price < technicals.sma_200:
                 below_200 = True
+                trend_rs_components.append(2.5)
                 weak_reasons.append(f"below 200-Day SMA (${technicals.sma_200:,.2f})")
             else:
+                trend_rs_components.append(4.2)
                 positive_reasons.append("above 200-Day SMA")
         if technicals.high_52 is not None and technicals.high_52 > 0:
             dd_pct = ((technicals.high_52 - live_price) / technicals.high_52) * 100.0
-            if dd_pct >= CORE_REVIEW_DRAWDOWN_PCT:
+            if dd_pct >= CORE_CATASTROPHIC_DRAWDOWN_PCT:
+                catastrophic_dd = True
                 deep_drawdown = True
                 weak_reasons.append(f"-{dd_pct:.1f}% off 52W High (${technicals.high_52:,.2f})")
+            elif dd_pct >= CORE_REVIEW_DRAWDOWN_PCT:
+                deep_drawdown = True
+                weak_reasons.append(f"-{dd_pct:.1f}% off 52W High (${technicals.high_52:,.2f})")
+
+    if primary_rs is not None:
+        if primary_rs >= 5.0:
+            trend_rs_components.append(4.8)
+        elif primary_rs >= RS_OUTPERFORM_THRESHOLD_PCT:
+            trend_rs_components.append(4.2)
+        elif primary_rs <= -8.0:
+            trend_rs_components.append(1.4)
+        elif primary_rs <= CORE_RS_LAG_TRIGGER_PCT:
+            trend_rs_components.append(1.9)
+        elif primary_rs <= RS_LAG_THRESHOLD_PCT:
+            trend_rs_components.append(2.7)
+        else:
+            trend_rs_components.append(3.2)
+
+    if rs_sector_20d is not None:
+        if rs_sector_20d >= RS_OUTPERFORM_THRESHOLD_PCT:
+            trend_rs_components.append(4.4)
+            positive_reasons.append(f"Outperforming {sector_etf} ({rs_sector_20d:+.1f}% 20d)")
+        elif rs_sector_20d <= RS_LAG_THRESHOLD_PCT:
+            trend_rs_components.append(2.0)
+            if rs_sector_20d <= CORE_RS_LAG_TRIGGER_PCT:
+                weak_reasons.append(f"Lagging {sector_etf} ({rs_sector_20d:+.1f}% 20d)")
+        else:
+            trend_rs_components.append(3.2)
 
     if rs_label == "Outperforming" and primary_rs is not None:
         positive_reasons.append(f"Outperforming SPY ({primary_rs:+.1f}% 20d RS)")
     elif rs_label == "Lagging" and primary_rs is not None:
-        if primary_rs <= -8.0 or below_200 or deep_drawdown:
+        if primary_rs <= CORE_RS_LAG_TRIGGER_PCT or below_200 or deep_drawdown:
             weak_reasons.append(f"Lagging SPY ({primary_rs:+.1f}% 20d RS)")
 
-    # Classify Objective Quality Grade
+    trend_rs_score = (sum(trend_rs_components) / len(trend_rs_components)) if trend_rs_components else None
+
+    # Weighted Composite Score (re-normalized across available pillars)
+    weighted_pillars: List[Tuple[float, float]] = []
+    if quant_score is not None:
+        weighted_pillars.append((quant_score, 0.40))
+    if analyst_consensus_score is not None:
+        weighted_pillars.append((analyst_consensus_score, 0.25))
+    if factor_health_score is not None:
+        weighted_pillars.append((factor_health_score, 0.15))
+    if trend_rs_score is not None:
+        weighted_pillars.append((trend_rs_score, 0.20))
+
+    composite_score: Optional[float] = None
+    if weighted_pillars:
+        w_sum = sum(w for _, w in weighted_pillars)
+        composite_score = round(sum(s * w for s, w in weighted_pillars) / w_sum, 2)
+
+    # 3. Classify Objective Quality Grade (Market- & Sector-Aware)
     low_quant = quant_score is not None and quant_score < CORE_MIN_QUANT_RATING
-    is_recovering_above_mas = bool(
+    has_fundamental_weakness = bool(low_quant or ws_weak_flag or eps_rev_weak_flag)
+    # Align Pass 1 severe lag threshold with Core Thesis Review (-5% vs SPY, not outperforming sector)
+    lagging_severe = bool(
+        primary_rs is not None
+        and primary_rs <= CORE_RS_LAG_TRIGGER_PCT
+        and rs_sector_label != "Outperforming"
+    )
+    is_above_ema20_recovering = bool(
         live_price is not None
         and live_price > 0
         and tech_ok
@@ -1007,32 +1332,73 @@ def evaluate_pass1_quality(
         and not technicals.is_falling_knife
         and technicals.ema_20 is not None
         and live_price > technicals.ema_20
+    )
+    is_recovering_above_mas = bool(
+        is_above_ema20_recovering
+        and technicals is not None
         and (technicals.sma_50 is None or live_price >= technicals.sma_50)
     )
+    # Strong Recovery: high-quality leader surging out of a deep historical drawdown
+    # (e.g., MU -35.7% off old 52W High, but +14.9% vs SPY, +12.1% vs XLK, Quant 4.99, Composite 4.7/5)
+    is_strong_recovery = bool(
+        is_above_ema20_recovering
+        and not has_fundamental_weakness
+        and rs_label == "Outperforming"
+        and rs_sector_label != "Lagging"
+        and (
+            (composite_score is not None and composite_score >= 3.6)
+            or (quant_score is not None and quant_score > QUANT_BUY_THRESHOLD)
+        )
+        and (not below_200 or (primary_rs is not None and primary_rs >= 5.0))
+    )
 
-    if low_quant or (below_200 and (rs_label == "Lagging" or deep_drawdown)) or (deep_drawdown and rs_label == "Lagging"):
+    outperforming_market_or_sector = bool(
+        rs_label == "Outperforming" or rs_sector_label == "Outperforming"
+    )
+
+    if (
+        has_fundamental_weakness
+        or (composite_score is not None and composite_score < 2.6)
+        or (catastrophic_dd and not is_strong_recovery)
+        or (
+            below_200
+            and not is_strong_recovery
+            and (lagging_severe or (deep_drawdown and not outperforming_market_or_sector))
+        )
+        or (deep_drawdown and lagging_severe)
+    ):
         quality_grade = QUALITY_WEAK
         quality_badge = "🔴 Weak / Review"
-    elif (not below_200 and not deep_drawdown) and (
-        (quant_score is not None and quant_score > QUANT_BUY_THRESHOLD)
-        or (rs_label == "Outperforming" and (quant_score is None or quant_score >= CORE_MIN_QUANT_RATING))
-    ):
-        quality_grade = QUALITY_STRONG
-        quality_badge = "🟢 Strong"
     elif (
-        not below_200
-        and deep_drawdown
-        and is_recovering_above_mas
-        and (quant_score is not None and quant_score > QUANT_BUY_THRESHOLD)
-        and rs_label == "Outperforming"
+        (is_strong_recovery and (deep_drawdown or catastrophic_dd or (dd_pct is not None and dd_pct >= 15.0)))
+        or (
+            not below_200
+            and (deep_drawdown or (dd_pct is not None and dd_pct >= 15.0))
+            and is_recovering_above_mas
+            and (
+                (composite_score is not None and composite_score >= 3.6)
+                or (quant_score is not None and quant_score > QUANT_BUY_THRESHOLD and rs_label == "Outperforming")
+            )
+        )
     ):
         quality_grade = QUALITY_STRONG
         quality_badge = "🟢 Strong (Recovering)"
+    elif (
+        not below_200
+        and not deep_drawdown
+        and (
+            (composite_score is not None and composite_score >= 3.6)
+            or (quant_score is not None and quant_score > QUANT_BUY_THRESHOLD)
+            or (rs_label == "Outperforming" and (quant_score is None or quant_score >= CORE_MIN_QUANT_RATING))
+        )
+    ):
+        quality_grade = QUALITY_STRONG
+        quality_badge = "🟢 Strong"
     else:
         quality_grade = QUALITY_NEUTRAL
         quality_badge = "🟡 Neutral / Watch"
 
-    # 3. Anti-Echo-Chamber Divergence Detector
+    # 4. Anti-Echo-Chamber Divergence Detector
     divergence_warning: Optional[str] = None
     falling_knife = bool(tech_ok and technicals is not None and technicals.is_falling_knife)
     if conv.is_available and conv.score is not None:
@@ -1059,6 +1425,12 @@ def evaluate_pass1_quality(
         conviction=conv,
         divergence_warning=divergence_warning,
         reasons=all_reasons,
+        composite_score=composite_score,
+        analyst_consensus_score=analyst_consensus_score,
+        factor_health_score=factor_health_score,
+        sector_etf=sector_etf,
+        rs_sector_20d_pct=rs_sector_20d,
+        rs_sector_label=rs_sector_label,
     )
 
 
@@ -1623,13 +1995,16 @@ def evaluate_core_position(
     thesis_guardrail_price: Optional[float] = None,
     thesis_decided_at: Optional[datetime] = None,
     as_of_utc: Optional[datetime] = None,
+    pass1: Optional[Pass1QualityResult] = None,
+    fundamentals: Optional[object] = None,
 ) -> CoreEvaluation:
     """
-    Evaluate a Core holding (long leash) into a present-tense Position Plan
-    and Forward-Looking Add Note. Strictly fail-closed if live price is missing.
+    Evaluate a Core holding (long leash) into an Existing Shares Plan and Adding Capital Plan.
+    Strictly fail-closed if live price is missing.
 
-    Respects explicit user Thesis Review decisions ('INTACT' with auto re-trigger
-    guardrail floor & 45-day live re-evaluation, or 'EXIT_PLAN' with orderly trim).
+    Bundle C: Market- & Sector-Aware Thesis Review triggers prevent broad market corrections
+    from flagging healthy relative-strength leaders, while still catching fundamental breakdowns,
+    company-specific RS lag, and catastrophic drawdowns (-35%+).
     """
     sym = (symbol or "").strip().upper()
     empty_zones = PriceZones(None, "Unavailable", None, None, "Unavailable", None, "Unavailable")
@@ -1642,7 +2017,7 @@ def evaluate_core_position(
             rule_name="PRICE_UNAVAILABLE",
             trigger_price=None,
             position_plan="Live price unavailable (fail-closed). Click Refresh Live Prices or verify Symbol Mappings.",
-            forward_add_note="Add guidance paused until a verified live price is available.",
+            forward_add_note="Adding capital is paused until a verified live price is available.",
             zones=empty_zones,
         )
 
@@ -1653,32 +2028,98 @@ def evaluate_core_position(
             status_badge="ℹ️ Limited History",
             rule_name="LIMITED_HISTORY",
             trigger_price=None,
-            position_plan="Insufficient daily price history to compute Core moving averages and zones.",
+            position_plan="Insufficient daily price history to compute Core moving averages and guardrails.",
             forward_add_note="Verify fundamentals manually until sufficient trading history is available.",
             zones=empty_zones,
         )
 
     zones = _compute_core_zones(technicals, live_price=live_price)
 
-    # Check long-leash Thesis Review triggers
+    # Check Market- & Sector-Aware Thesis Review triggers
     review_reasons: List[str] = []
-    if technicals.high_52 is not None and technicals.high_52 > 0:
-        drawdown_pct = ((technicals.high_52 - live_price) / technicals.high_52) * 100.0
-        if drawdown_pct >= CORE_REVIEW_DRAWDOWN_PCT:
-            review_reasons.append(f"-{drawdown_pct:.1f}% off 52W High (${technicals.high_52:,.2f})")
+    primary_rs = (
+        (pass1.rs_20d_pct if pass1.rs_20d_pct is not None else pass1.rs_60d_pct)
+        if pass1 is not None
+        else None
+    )
+    sector_outperforming = bool(pass1 is not None and pass1.rs_sector_label == "Outperforming")
+    # Technical drawdown / below-200 triggers are RS-gated when market context is available
+    is_idiosyncratic_lag = (
+        primary_rs is None  # When no market benchmark is provided, keep standalone technical check
+        or (primary_rs <= CORE_RS_LAG_TRIGGER_PCT and not sector_outperforming)
+    )
 
-    if technicals.sma_200 is not None and live_price < technicals.sma_200:
-        review_reasons.append(f"below 200-Day SMA (${technicals.sma_200:,.2f})")
-
-    if (
+    # 1. Fundamental Breakdown Triggers (Always Fire regardless of SPY)
+    quant_ok = (
         quant_rating_result is not None
         and quant_rating_result.is_available
         and quant_rating_result.quant_rating is not None
-        and quant_rating_result.quant_rating < CORE_MIN_QUANT_RATING
-    ):
+    )
+    quant_score = float(quant_rating_result.quant_rating) if quant_ok and quant_rating_result else None
+    if quant_score is not None and quant_score < CORE_MIN_QUANT_RATING:
         review_reasons.append(
-            f"fresh Quant Rating dropped to {quant_rating_result.quant_rating:.2f} (< {CORE_MIN_QUANT_RATING:.1f})"
+            f"fresh Quant Rating dropped to {quant_score:.2f} (< {CORE_MIN_QUANT_RATING:.1f})"
         )
+
+    fund_ok = fundamentals is not None and bool(getattr(fundamentals, "is_available", False))
+    yf_rec_mean = _safe_float(getattr(fundamentals, "recommendation_mean", None)) if fund_ok else None
+    yf_analyst_cnt = getattr(fundamentals, "analyst_count", None) if fund_ok else None
+    if (
+        yf_rec_mean is not None
+        and 1.0 <= yf_rec_mean <= 5.0
+        and yf_analyst_cnt is not None
+        and yf_analyst_cnt >= 5
+    ):
+        yf_score = 6.0 - yf_rec_mean
+        if yf_score < CORE_MIN_WALL_STREET_RATING:
+            review_reasons.append(
+                f"Wall Street Consensus weakened to {yf_score:.2f}/5 ({yf_analyst_cnt} analysts)"
+            )
+
+    q_metrics = (
+        quant_rating_result.metrics
+        if (quant_ok and quant_rating_result and isinstance(quant_rating_result.metrics, dict))
+        else {}
+    )
+    fg = q_metrics.get("factor_grades") if isinstance(q_metrics.get("factor_grades"), dict) else {}
+    eps_g = (fg.get("eps_revisions") or "").upper()
+    if eps_g in ("D", "D-", "F") and quant_score is not None and quant_score < 3.0:
+        review_reasons.append(f"EPS Revisions grade {eps_g} alongside Quant {quant_score:.2f}")
+
+    # 2. Catastrophic Safety Net (-35%+) & Market/Sector-Relative Technical Breakdown
+    has_fundamental_weakness = bool(review_reasons)
+    below_200 = bool(technicals.sma_200 is not None and live_price < technicals.sma_200)
+    is_strong_recovery = bool(
+        not has_fundamental_weakness
+        and not technicals.is_falling_knife
+        and technicals.ema_20 is not None
+        and live_price > technicals.ema_20
+        and pass1 is not None
+        and pass1.rs_label == "Outperforming"
+        and pass1.rs_sector_label != "Lagging"
+        and (
+            (pass1.composite_score is not None and pass1.composite_score >= 3.6)
+            or (quant_score is not None and quant_score > QUANT_BUY_THRESHOLD)
+        )
+        and (not below_200 or (primary_rs is not None and primary_rs >= 5.0))
+    )
+
+    if technicals.high_52 is not None and technicals.high_52 > 0:
+        drawdown_pct = ((technicals.high_52 - live_price) / technicals.high_52) * 100.0
+        if drawdown_pct >= CORE_CATASTROPHIC_DRAWDOWN_PCT and not is_strong_recovery:
+            review_reasons.append(f"-{drawdown_pct:.1f}% off 52W High (${technicals.high_52:,.2f})")
+        elif drawdown_pct >= CORE_REVIEW_DRAWDOWN_PCT and is_idiosyncratic_lag:
+            rs_note = f", lagging SPY {primary_rs:+.1f}%" if primary_rs is not None else ""
+            review_reasons.append(f"-{drawdown_pct:.1f}% off 52W High (${technicals.high_52:,.2f}{rs_note})")
+
+    if below_200 and is_idiosyncratic_lag and not is_strong_recovery:
+        rs_note = f", lagging SPY {primary_rs:+.1f}%" if primary_rs is not None else ""
+        review_reasons.append(f"below 200-Day SMA (${technicals.sma_200:,.2f}{rs_note})")
+
+    # Keep Core Thesis Review strictly synchronized with Pass 1 Weakness (single source of truth)
+    if pass1 is not None and pass1.quality_grade == QUALITY_WEAK and not review_reasons:
+        p1_reason = "; ".join(pass1.reasons) if pass1.reasons else "Pass 1 composite quality weakened"
+        review_reasons.append(p1_reason)
 
     has_review_trigger = bool(review_reasons)
     thesis_decision = evaluate_thesis_decision_state(
@@ -1707,7 +2148,6 @@ def evaluate_core_position(
     if thesis_decision.is_active and thesis_decision.status == THESIS_EXIT_PLAN:
         bounce_price, bounce_label = compute_bounce_target(live_price, technicals)
         bounce_str = f"${bounce_price:,.2f} ({bounce_label})" if bounce_price is not None else "overhead resistance"
-        # Tighter present-tense protective stop for an exit plan (20 EMA / 10-Day Low / guardrail)
         exit_stop_candidates: List[Tuple[float, str]] = []
         if technicals.low_10 is not None and 0 < technicals.low_10 < live_price * 0.99:
             exit_stop_candidates.append((technicals.low_10, "10-Day Swing Low"))
@@ -1730,7 +2170,7 @@ def evaluate_core_position(
                 f"Thesis Weakened (Exit Plan active). Target trimming 50% on strength above {bounce_str}, "
                 f"and protect remaining shares with a firm GTC stop below ${exit_stop:,.2f} ({exit_stop_lbl})."
             ),
-            forward_add_note="Do not add capital — Exit / Trim Plan is active until you complete the exit or change your decision.",
+            forward_add_note="Do not add capital while Exit / Trim Plan is active.",
             zones=zones,
             review_reasons=tuple(review_reasons),
             thesis_decision=thesis_decision,
@@ -1752,13 +2192,13 @@ def evaluate_core_position(
         )
         if confirm_str and zones.buy_zone_low is not None and zones.buy_zone_high is not None:
             add_note = (
-                f"Bracketed Recovery Add — ⬇️ Pullback Add: {buy_range_str} ({zones.buy_zone_label}); "
-                f"⬆️ Confirmation Add: above {confirm_str} if recovery continues without pulling back."
+                f"Since the thesis is intact, recovery adds are bracketed: add on a pullback to "
+                f"{buy_range_str} ({zones.buy_zone_label}), or add on confirmation if price rises above {confirm_str}."
             )
         elif confirm_str:
-            add_note = f"Recovery Add — watch for ⬆️ Confirmation Add above {confirm_str}."
+            add_note = f"Since the thesis is intact, watch to add on confirmation if price rises above {confirm_str}."
         else:
-            add_note = f"Recovery Add — look for pullback support near {buy_range_str}."
+            add_note = f"Since the thesis is intact, target adding on pullbacks into {buy_range_str}."
 
         in_buy = (
             zones.buy_zone_low is not None
@@ -1772,8 +2212,8 @@ def evaluate_core_position(
             rule_name="CORE_THESIS_CONFIRMED",
             trigger_price=eff_guardrail,
             position_plan=(
-                f"Thesis Confirmed (Hold / Accumulate){exp_txt}. Guardrail floor active at {guardrail_str} — "
-                f"Thesis Review will auto-reopen if price breaks below {guardrail_str} or Quant drops < {CORE_MIN_QUANT_RATING:.1f}."
+                f"Thesis confirmed{exp_txt} — holding existing shares with an active guardrail alert at "
+                f"{guardrail_str}. Auto-rechecks if price breaks below {guardrail_str} or fundamentals weaken."
             ),
             forward_add_note=add_note,
             zones=zones,
@@ -1791,22 +2231,22 @@ def evaluate_core_position(
             else ""
         )
         pos_plan = (
-            f"{retrigger_prefix}Thesis Review triggered ({reasons_text}). Core holdings carry no blind sell stop — "
-            f"confirm whether your thesis is Intact (locks guardrail at {floor_str} — {zones.review_floor_label}), "
+            f"{retrigger_prefix}Thesis Review needed ({reasons_text}). Core holdings carry no blind stop — "
+            f"confirm Thesis Intact (locks guardrail at {floor_str} — {zones.review_floor_label}), "
             "switch to an Exit / Trim Plan, or move to Momentum."
         )
         if technicals.is_falling_knife:
             add_note = (
-                "🔪 Falling Knife active — pause adding new shares until price stabilizes and reclaims the 20-Day EMA."
+                "🔪 Falling Knife active — hold off on adding new capital until price stabilizes and reclaims the 20-Day EMA."
             )
         elif confirm_str:
             add_note = (
-                f"Confirm your thesis first. If Intact, bracketed levels ready: ⬇️ Pullback {buy_range_str} "
-                f"or ⬆️ Confirmation above {confirm_str}."
+                f"Pause new capital until you confirm your thesis. If Intact, recovery adds bracket at "
+                f"{buy_range_str} (pullback) or above {confirm_str} (confirmation)."
             )
         else:
             add_note = (
-                f"Pause adding until you confirm the long-term thesis is intact (Pullback support ref: {buy_range_str})."
+                f"Pause new capital until you confirm your thesis (pullback support reference: {buy_range_str})."
             )
         return CoreEvaluation(
             symbol=sym,
@@ -1892,8 +2332,14 @@ def evaluate_core_position(
             has_review_trigger=has_review_trigger,
         )
 
-    # 5. ON TRACK: Healthy Core Hold (Above or slightly below Buy Zone without review flags)
-    if zones.buy_zone_high is not None and live_price > zones.buy_zone_high:
+    # 5. ON TRACK: Healthy Core Hold (or Bracketed Recovery when in Early Recovery without Thesis Review)
+    if confirm_str and zones.buy_zone_low is not None and zones.buy_zone_high is not None:
+        add_note = (
+            f"Recovery adds are bracketed: add on a pullback to {buy_range_str} ({zones.buy_zone_label}), "
+            f"or add on confirmation if price rises above {confirm_str}."
+        )
+        trigger_ref = zones.review_floor
+    elif zones.buy_zone_high is not None and live_price > zones.buy_zone_high:
         pct_above = ((live_price - zones.buy_zone_high) / zones.buy_zone_high) * 100.0
         add_note = (
             f"Trading +{pct_above:.1f}% above Buy Zone ({buy_range_str}). "
@@ -1917,7 +2363,7 @@ def evaluate_core_position(
         rule_name="CORE_HEALTHY_HOLD",
         trigger_price=trigger_ref,
         position_plan=(
-            f"Core thesis & structure intact. Hold shares; keep a Guardrail Floor alert at "
+            f"Core thesis & structure intact. Hold existing shares with a Guardrail Floor alert at "
             f"{floor_str} ({zones.review_floor_label})."
         ),
         forward_add_note=add_note,
@@ -1978,20 +2424,28 @@ def evaluate_momentum_position(
     technicals: Optional[StockTechnicals],
     quant_rating_result: Optional[QuantRatingResult] = None,
     is_leveraged: bool = False,
+    conviction: Optional[UserConvictionResult] = None,
+    pass1: Optional[Pass1QualityResult] = None,
 ) -> MomentumEvaluation:
     """
     Evaluate a Momentum holding (shorter leash) into an exact Broker Order / Position Plan
-    and Forward-Looking Add Note.
+    and Adding Capital Plan.
 
-    Core Guarantees:
-    - Strictly fail-closed if live price is unavailable.
-    - ATR-floored trailing-stop ratchet tiers (+15% / +30% / +50% / MACD Bearish Cross)
-      framed around scaling in pieces.
-    - Present-tense downside plan whenever price is already below initial stop / 50 SMA
-      (recommended protective floor is ALWAYS strictly below current live price).
+    Bundle C Enhancements:
+    - Conviction-scaled, ATR-floored Momentum leash:
+        High (4–5) -> Wide (-12%, 2.5x ATR, profit ratchet at +25%, no 5% MACD hair-trigger)
+        Standard (3 / Not Rated) -> Balanced (-10%, 2.0x ATR, profit ratchet at +20%)
+        Low (1–2) -> Tight (-7%, 1.5x ATR, profit ratchet at +15%)
+    - Decisive 50-Day SMA breakdown check (no whipsaw on a 1-day wick below 50 SMA).
     """
     sym = (symbol or "").strip().upper()
     empty_zones = MomentumZones(None, None, "Unavailable", None, None, "Unavailable", None, "Unavailable")
+    conv_score = (
+        conviction.score
+        if (conviction is not None and conviction.is_available and conviction.score is not None)
+        else None
+    )
+    leash = get_momentum_leash_profile(conviction_score=conv_score, is_leveraged=is_leveraged)
 
     if live_price is None or live_price <= 0:
         return MomentumEvaluation(
@@ -2007,6 +2461,7 @@ def evaluate_momentum_position(
             position_plan="Live price unavailable (fail-closed). Click Refresh Data or check Symbol Mappings.",
             forward_add_note="Add guidance paused until a verified live price is available.",
             zones=empty_zones,
+            leash_label=leash.badge_label,
         )
 
     tech_ok = technicals is not None and technicals.is_available
@@ -2048,25 +2503,25 @@ def evaluate_momentum_position(
         else "N/A"
     )
 
-    # 2. Next Profit-Scaling Milestone
+    # 2. Next Profit-Scaling Milestone (scaled by Conviction Leash)
     next_tier_price: Optional[float] = None
     next_tier_label = "Unavailable"
     if avg_cost is not None and avg_cost > 0 and gain_pct is not None:
-        if gain_pct < MOMENTUM_TIER1_GAIN_PCT:
-            next_tier_price = avg_cost * (1.0 + MOMENTUM_TIER1_GAIN_PCT / 100.0)
-            next_tier_label = f"+{MOMENTUM_TIER1_GAIN_PCT:.0f}% Profit Ratchet"
-        elif gain_pct < MOMENTUM_TIER2_GAIN_PCT:
-            next_tier_price = avg_cost * (1.0 + MOMENTUM_TIER2_GAIN_PCT / 100.0)
-            next_tier_label = f"+{MOMENTUM_TIER2_GAIN_PCT:.0f}% Strong Runner"
-        elif gain_pct < MOMENTUM_TIER3_GAIN_PCT:
-            next_tier_price = avg_cost * (1.0 + MOMENTUM_TIER3_GAIN_PCT / 100.0)
-            next_tier_label = f"+{MOMENTUM_TIER3_GAIN_PCT:.0f}% Rocket Ride"
+        if gain_pct < leash.tier1_gain_pct:
+            next_tier_price = avg_cost * (1.0 + leash.tier1_gain_pct / 100.0)
+            next_tier_label = f"+{leash.tier1_gain_pct:.0f}% Profit Ratchet"
+        elif gain_pct < leash.tier2_gain_pct:
+            next_tier_price = avg_cost * (1.0 + leash.tier2_gain_pct / 100.0)
+            next_tier_label = f"+{leash.tier2_gain_pct:.0f}% Strong Runner"
+        elif gain_pct < leash.tier3_gain_pct:
+            next_tier_price = avg_cost * (1.0 + leash.tier3_gain_pct / 100.0)
+            next_tier_label = f"+{leash.tier3_gain_pct:.0f}% Rocket Ride"
         else:
             next_tier_price = live_price
-            next_tier_label = "Top Tier (≥50% Gain)"
+            next_tier_label = f"Top Tier (≥{leash.tier3_gain_pct:.0f}% Gain)"
     elif sma_50 is not None:
-        next_tier_price = sma_50 * 1.15
-        next_tier_label = "+15% above 50 SMA"
+        next_tier_price = sma_50 * (1.0 + leash.tier1_gain_pct / 100.0)
+        next_tier_label = f"+{leash.tier1_gain_pct:.0f}% above 50 SMA"
 
     # 3. Forward-Looking Add Note (never chases extended highs or downtrends)
     if falling_knife:
@@ -2109,14 +2564,16 @@ def evaluate_momentum_position(
     ):
         quant_warn = f" Note: Quant Rating is Sell ({quant_rating_result.quant_rating:.2f})."
 
-    # 4. Profit-Scaling & ATR-Floored Trailing Stop Tiers (gain >= 15%)
+    # 4. Profit-Scaling & ATR-Floored Trailing Stop Tiers (Conviction-Scaled!)
     macd_bearish = (
         macd_line is not None and macd_signal is not None and macd_line < macd_signal
     )
 
-    if gain_pct is not None and gain_pct >= MOMENTUM_TIER1_GAIN_PCT:
-        if macd_bearish:
-            trail_pct = _momentum_atr_floor_pct(live_price, atr_14, 5.0)
+    if gain_pct is not None and gain_pct >= leash.tier1_gain_pct:
+        if macd_bearish and leash.macd_hair_trigger:
+            trail_pct = _momentum_atr_floor_pct(
+                live_price, atr_14, leash.macd_trail_pct, atr_multiplier=leash.atr_multiplier
+            )
             trail_dlr = live_price * (trail_pct / 100.0)
             stop_price = live_price - trail_dlr
             summary = f"Trailing Stop {trail_pct:.1f}% (${trail_dlr:,.2f} / ~${stop_price:,.2f}) on 50–100%"
@@ -2131,7 +2588,7 @@ def evaluate_momentum_position(
                 trailing_stop_dollars=trail_dlr,
                 recommended_order_summary=summary,
                 position_plan=(
-                    f"Up +{gain_pct:.1f}% with MACD bearish cross. {summary} — "
+                    f"Up +{gain_pct:.1f}% with MACD bearish cross ({leash.badge_label}). {summary} — "
                     f"or trim 50% into strength now and trail the rest.{quant_warn}"
                 ),
                 forward_add_note=forward_add_note,
@@ -2145,17 +2602,26 @@ def evaluate_momentum_position(
                     next_tier_price=next_tier_price,
                     next_tier_label=next_tier_label,
                 ),
+                leash_label=leash.badge_label,
             )
 
-        if gain_pct >= MOMENTUM_TIER3_GAIN_PCT:
-            trail_pct = _momentum_atr_floor_pct(live_price, atr_14, 6.0)
+        macd_watch_note = (
+            " MACD recently crossed bearish — with High Conviction (Wide Leash), watch or optionally trim 25% without tightening into a hair-trigger stop."
+            if (macd_bearish and not leash.macd_hair_trigger)
+            else ""
+        )
+
+        if gain_pct >= leash.tier3_gain_pct:
+            trail_pct = _momentum_atr_floor_pct(
+                live_price, atr_14, leash.tier3_trail_pct, atr_multiplier=leash.atr_multiplier
+            )
             trail_dlr = live_price * (trail_pct / 100.0)
             stop_price = live_price - trail_dlr
             summary = f"Trailing Stop {trail_pct:.1f}% (${trail_dlr:,.2f} / ~${stop_price:,.2f})"
             return MomentumEvaluation(
                 symbol=sym,
                 priority=PRIORITY_OPPORTUNITY,
-                status_badge="🚀 Rocket Ride (≥50%)",
+                status_badge=f"🚀 Rocket Ride (≥{leash.tier3_gain_pct:.0f}%)",
                 rule_name="MOMENTUM_ROCKET_RIDE",
                 order_type="TRAILING STOP %",
                 trigger_price=stop_price,
@@ -2163,8 +2629,8 @@ def evaluate_momentum_position(
                 trailing_stop_dollars=trail_dlr,
                 recommended_order_summary=summary,
                 position_plan=(
-                    f"Up +{gain_pct:.1f}%. Consider trimming 1/3 into strength and setting a GTC "
-                    f"{summary} (ATR-floored) on remaining shares.{quant_warn}"
+                    f"Up +{gain_pct:.1f}% ({leash.badge_label}). Consider trimming 1/3 into strength and setting a GTC "
+                    f"{summary} (ATR-floored) on remaining shares.{macd_watch_note}{quant_warn}"
                 ),
                 forward_add_note=forward_add_note,
                 zones=MomentumZones(
@@ -2177,17 +2643,20 @@ def evaluate_momentum_position(
                     next_tier_price=next_tier_price,
                     next_tier_label=next_tier_label,
                 ),
+                leash_label=leash.badge_label,
             )
 
-        if gain_pct >= MOMENTUM_TIER2_GAIN_PCT:
-            trail_pct = _momentum_atr_floor_pct(live_price, atr_14, 8.0)
+        if gain_pct >= leash.tier2_gain_pct:
+            trail_pct = _momentum_atr_floor_pct(
+                live_price, atr_14, leash.tier2_trail_pct, atr_multiplier=leash.atr_multiplier
+            )
             trail_dlr = live_price * (trail_pct / 100.0)
             stop_price = live_price - trail_dlr
             summary = f"Trailing Stop {trail_pct:.1f}% (${trail_dlr:,.2f} / ~${stop_price:,.2f})"
             return MomentumEvaluation(
                 symbol=sym,
                 priority=PRIORITY_OPPORTUNITY,
-                status_badge="🚀 Strong Runner (≥30%)",
+                status_badge=f"🚀 Strong Runner (≥{leash.tier2_gain_pct:.0f}%)",
                 rule_name="MOMENTUM_STRONG_RUNNER",
                 order_type="TRAILING STOP %",
                 trigger_price=stop_price,
@@ -2195,8 +2664,8 @@ def evaluate_momentum_position(
                 trailing_stop_dollars=trail_dlr,
                 recommended_order_summary=summary,
                 position_plan=(
-                    f"Up +{gain_pct:.1f}%. Tighten GTC {summary} (ATR-floored) on 50–100% of shares "
-                    f"(or trim 1/3 now and let the remainder run).{quant_warn}"
+                    f"Up +{gain_pct:.1f}% ({leash.badge_label}). Set GTC {summary} (ATR-floored) on 50–100% of shares "
+                    f"(or trim 1/3 now and let the remainder run).{macd_watch_note}{quant_warn}"
                 ),
                 forward_add_note=forward_add_note,
                 zones=MomentumZones(
@@ -2209,17 +2678,20 @@ def evaluate_momentum_position(
                     next_tier_price=next_tier_price,
                     next_tier_label=next_tier_label,
                 ),
+                leash_label=leash.badge_label,
             )
 
-        # Tier 1: +15% to +30% Profit Ratchet
-        trail_pct = _momentum_atr_floor_pct(live_price, atr_14, 10.0)
+        # Tier 1 Profit Ratchet
+        trail_pct = _momentum_atr_floor_pct(
+            live_price, atr_14, leash.tier1_trail_pct, atr_multiplier=leash.atr_multiplier
+        )
         trail_dlr = live_price * (trail_pct / 100.0)
         stop_price = live_price - trail_dlr
         summary = f"Trailing Stop {trail_pct:.1f}% (${trail_dlr:,.2f} / ~${stop_price:,.2f})"
         return MomentumEvaluation(
             symbol=sym,
             priority=PRIORITY_OPPORTUNITY,
-            status_badge="🚀 Profit Ratchet (≥15%)",
+            status_badge=f"🚀 Profit Ratchet (≥{leash.tier1_gain_pct:.0f}%)",
             rule_name="MOMENTUM_PROFIT_RATCHET",
             order_type="TRAILING STOP %",
             trigger_price=stop_price,
@@ -2227,7 +2699,8 @@ def evaluate_momentum_position(
             trailing_stop_dollars=trail_dlr,
             recommended_order_summary=summary,
             position_plan=(
-                f"Up +{gain_pct:.1f}%. Set GTC {summary} (ATR-floored) to protect gains while letting the winner run.{quant_warn}"
+                f"Up +{gain_pct:.1f}% ({leash.badge_label}). Set GTC {summary} (ATR-floored) to protect gains "
+                f"while giving the winner room to breathe.{macd_watch_note}{quant_warn}"
             ),
             forward_add_note=forward_add_note,
             zones=MomentumZones(
@@ -2240,10 +2713,11 @@ def evaluate_momentum_position(
                 next_tier_price=next_tier_price,
                 next_tier_label=next_tier_label,
             ),
+            leash_label=leash.badge_label,
         )
 
-    # 5. Gain < 15% (or unknown avg cost): check if ALREADY below risk floor / downtrending
-    hard_stop_pct = MOMENTUM_LEVERAGED_HARD_STOP_PCT if is_leveraged else MOMENTUM_BASE_HARD_STOP_PCT
+    # 5. Gain < Tier 1 (or unknown avg cost): check if ALREADY below risk floor or decisively broken 50 SMA
+    hard_stop_pct = leash.base_hard_stop_pct
     cost_stop = (
         avg_cost * (1.0 - hard_stop_pct / 100.0)
         if avg_cost is not None and avg_cost > 0
@@ -2251,13 +2725,25 @@ def evaluate_momentum_position(
     )
 
     below_cost_stop = cost_stop is not None and live_price < cost_stop
-    below_50_downtrend = (
-        sma_50 is not None
-        and live_price < sma_50
-        and (falling_knife or (sma_50_slope is not None and sma_50_slope < 0.0))
-    )
 
-    if below_cost_stop or below_50_downtrend:
+    # Decisive 50-Day SMA breakdown (avoids whipsaw on a tiny 1-day wick below 50 SMA)
+    rs_lagging_strongly = bool(
+        pass1 is not None
+        and pass1.rs_20d_pct is not None
+        and pass1.rs_20d_pct <= CORE_RS_LAG_TRIGGER_PCT
+        and pass1.rs_sector_label != "Outperforming"
+    )
+    weak_p1 = bool(pass1 is not None and pass1.quality_grade == QUALITY_WEAK)
+    decisive_below_50 = False
+    if sma_50 is not None and live_price < sma_50:
+        if falling_knife or weak_p1 or rs_lagging_strongly:
+            decisive_below_50 = True
+        elif atr_14 is not None and atr_14 > 0 and live_price < (sma_50 - atr_14) and (sma_50_slope is not None and sma_50_slope < 0.0):
+            decisive_below_50 = True
+        elif atr_14 is None and live_price < (sma_50 * 0.97) and (sma_50_slope is not None and sma_50_slope < 0.0):
+            decisive_below_50 = True
+
+    if below_cost_stop or decisive_below_50:
         # Present-tense downside plan: compute a fresh floor strictly BELOW live_price
         floor_candidates: List[Tuple[float, str]] = []
         if low_10 is not None and atr_14 is not None and atr_14 > 0:
@@ -2268,10 +2754,11 @@ def evaluate_momentum_position(
             floor_candidates.append((sma_100, "100-Day SMA Floor"))
 
         if floor_candidates:
-            # Prefer the tighter (higher) valid floor still below live price
             floor_price, floor_label = max(floor_candidates, key=lambda x: x[0])
         else:
-            fallback_pct = _momentum_atr_floor_pct(live_price, atr_14, 6.0)
+            fallback_pct = _momentum_atr_floor_pct(
+                live_price, atr_14, max(6.0, hard_stop_pct * 0.7), atr_multiplier=leash.atr_multiplier
+            )
             floor_price = live_price * (1.0 - fallback_pct / 100.0)
             floor_label = f"-{fallback_pct:.1f}% Present-Tense Floor"
 
@@ -2279,8 +2766,8 @@ def evaluate_momentum_position(
         reason_bits = []
         if below_cost_stop and gain_pct is not None:
             reason_bits.append(f"down {gain_pct:.1f}% vs avg cost")
-        if below_50_downtrend and sma_50 is not None:
-            reason_bits.append(f"below declining 50 SMA (${sma_50:,.2f})")
+        if decisive_below_50 and sma_50 is not None:
+            reason_bits.append(f"decisively below 50 SMA (${sma_50:,.2f})")
         reason_str = " & ".join(reason_bits) or "below short-leash support"
 
         bounce_price, bounce_label = compute_bounce_target(live_price, technicals)
@@ -2301,9 +2788,9 @@ def evaluate_momentum_position(
             trailing_stop_dollars=None,
             recommended_order_summary=summary,
             position_plan=(
-                f"Currently {reason_str}. Avoid panic-selling at lows: consider trimming 50% on a bounce {bounce_clause}, "
-                f"set a firm GTC Stop at ${floor_price:,.2f} ({floor_label}, -{floor_dist_pct:.1f}% from here), "
-                f"and re-evaluate in 5 days.{quant_warn}"
+                f"Currently {reason_str} ({leash.badge_label}). Avoid panic-selling at lows: consider trimming 50% "
+                f"on a bounce {bounce_clause}, set a firm GTC Stop at ${floor_price:,.2f} ({floor_label}, "
+                f"-{floor_dist_pct:.1f}% from here), and re-evaluate in 5 days.{quant_warn}"
             ),
             forward_add_note=forward_add_note,
             zones=MomentumZones(
@@ -2316,18 +2803,19 @@ def evaluate_momentum_position(
                 next_tier_price=next_tier_price,
                 next_tier_label=next_tier_label,
             ),
+            leash_label=leash.badge_label,
         )
 
-    # 6. Active Protection (above initial risk floor, gain < 15%)
-    atr_noise_buffer = (atr_14 * MOMENTUM_ATR_MULTIPLIER) if (atr_14 is not None and atr_14 > 0) else (live_price * 0.05)
+    # 6. Active Protection (above initial risk floor, gain < Tier 1)
+    atr_noise_buffer = (atr_14 * leash.atr_multiplier) if (atr_14 is not None and atr_14 > 0) else (live_price * 0.06)
     max_safe_stop = max(0.01, live_price - atr_noise_buffer)
 
     stop_price: float
     stop_label: str
     if cost_stop is not None and cost_stop < live_price:
-        stop_price = cost_stop
-        stop_label = f"-{hard_stop_pct:.0f}% Cost Stop"
-        # Tighten to 50 SMA - 1xATR if higher than cost stop and safely outside 1.5xATR noise
+        # Ensure cost stop isn't tighter than ATR noise floor unless explicitly below it
+        stop_price = min(cost_stop, max_safe_stop) if (gain_pct is not None and gain_pct >= 0) else cost_stop
+        stop_label = f"-{hard_stop_pct:.0f}% Cost Stop ({leash.tier_name})"
         if sma_50 is not None and atr_14 is not None:
             struct_stop = sma_50 - atr_14
             if stop_price < struct_stop <= max_safe_stop:
@@ -2337,9 +2825,11 @@ def evaluate_momentum_position(
         stop_price = min(sma_50 - atr_14, max_safe_stop)
         stop_label = "50 SMA − 1×ATR"
     else:
-        fallback_pct = _momentum_atr_floor_pct(live_price, atr_14, hard_stop_pct)
+        fallback_pct = _momentum_atr_floor_pct(
+            live_price, atr_14, hard_stop_pct, atr_multiplier=leash.atr_multiplier
+        )
         stop_price = live_price * (1.0 - fallback_pct / 100.0)
-        stop_label = f"-{fallback_pct:.1f}% ATR Risk Stop"
+        stop_label = f"-{fallback_pct:.1f}% ATR Risk Stop ({leash.tier_name})"
 
     stop_dist_pct = ((live_price - stop_price) / live_price) * 100.0
     summary = f"GTC Stop on Quote at ${stop_price:,.2f} (-{stop_dist_pct:.1f}% from live)"
@@ -2354,8 +2844,8 @@ def evaluate_momentum_position(
         trailing_stop_dollars=None,
         recommended_order_summary=summary,
         position_plan=(
-            f"Position within Momentum leash. Set {summary} ({stop_label}) to cap downside risk "
-            f"while allowing room to reach the +{MOMENTUM_TIER1_GAIN_PCT:.0f}% Profit Ratchet.{quant_warn}"
+            f"Position within Momentum leash ({leash.badge_label}). Set {summary} ({stop_label}) to cap downside risk "
+            f"while allowing room to reach the +{leash.tier1_gain_pct:.0f}% Profit Ratchet.{quant_warn}"
         ),
         forward_add_note=forward_add_note,
         zones=MomentumZones(
@@ -2368,6 +2858,7 @@ def evaluate_momentum_position(
             next_tier_price=next_tier_price,
             next_tier_label=next_tier_label,
         ),
+        leash_label=leash.badge_label,
     )
 
 
@@ -2386,6 +2877,7 @@ def evaluate_pass3_account_execution(
     thesis_guardrail_price: Optional[float] = None,
     thesis_decided_at: Optional[datetime] = None,
     as_of_utc: Optional[datetime] = None,
+    fundamentals: Optional[object] = None,
 ) -> AccountExecutionPlan:
     """
     Pass 3: Combine cost-basis-free Pass 1 (Quality & RS) + Pass 2 (Technicals & Zones)
@@ -2450,6 +2942,8 @@ def evaluate_pass3_account_execution(
             thesis_guardrail_price=thesis_guardrail_price,
             thesis_decided_at=thesis_decided_at,
             as_of_utc=as_of_utc,
+            pass1=pass1,
+            fundamentals=fundamentals,
         )
         # Respect active user thesis decisions (CONFIRMED or EXIT_PLAN) directly
         if core_eval.rule_name == "CORE_THESIS_CONFIRMED":
@@ -2498,18 +2992,10 @@ def evaluate_pass3_account_execution(
                 position_plan=f"{core_eval.position_plan}{rs_context}",
             )
 
-        if core_eval.rule_name == "CORE_THESIS_REVIEW" or pass1.quality_grade == QUALITY_WEAK:
+        if core_eval.rule_name == "CORE_THESIS_REVIEW":
             reasons_text = "; ".join(core_eval.review_reasons or pass1.reasons) or "objective quality weakened"
             summary = f"Thesis Review · Guardrail Floor {floor_str} · Trim bounce {bounce_clause}"
-            plan = (
-                f"{core_eval.position_plan}{rs_context}"
-                if core_eval.rule_name == "CORE_THESIS_REVIEW"
-                else (
-                    f"Thesis Review triggered ({reasons_text}). Core holdings carry no blind stop — "
-                    f"confirm Thesis Intact (guardrail {floor_str}), switch to Exit / Trim Plan {bounce_clause}, "
-                    f"or move to Momentum.{rs_context}"
-                )
-            )
+            plan = f"{core_eval.position_plan}{rs_context}"
             return AccountExecutionPlan(
                 account_id=account_pos.account_id,
                 account_number=account_pos.account_number,
@@ -2605,6 +3091,8 @@ def evaluate_pass3_account_execution(
         technicals=technicals,
         quant_rating_result=quant_rating_result,
         is_leveraged=is_leveraged,
+        conviction=pass1.conviction,
+        pass1=pass1,
     )
     return AccountExecutionPlan(
         account_id=account_pos.account_id,
@@ -2624,6 +3112,7 @@ def evaluate_pass3_account_execution(
         trailing_stop_dollars=mom_eval.trailing_stop_dollars,
         recommended_order_summary=mom_eval.recommended_order_summary,
         position_plan=f"{mom_eval.position_plan}{rs_context}",
+        leash_label=mom_eval.leash_label,
     )
 
 
@@ -2840,6 +3329,20 @@ class PortfolioStrategyService:
         )
         val = self.session.execute(stmt).scalar_one_or_none()
         return val or ""
+
+    def get_all_user_notes(self, user_id: int) -> Dict[str, str]:
+        """Return `{UPPER_SYMBOL: notes}` for all rows with non-empty personal notes."""
+        rows = self.session.execute(
+            select(UserTickerSettings.symbol, UserTickerSettings.notes).where(
+                UserTickerSettings.user_id == user_id,
+                UserTickerSettings.notes.is_not(None),
+            )
+        ).fetchall()
+        return {
+            (r.symbol or "").strip().upper(): (r.notes or "").strip()
+            for r in rows
+            if r.symbol and r.notes and r.notes.strip()
+        }
 
     def set_user_ticker_notes(self, user_id: int, symbol: str, notes: str) -> None:
         """Upsert personal notes for `(user_id, symbol)` without altering an existing bucket."""

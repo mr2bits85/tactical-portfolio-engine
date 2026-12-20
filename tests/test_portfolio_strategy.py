@@ -12,7 +12,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from data_processor import TAX_DEFERRED, TAX_ROTH, TAX_TAXABLE, infer_tax_treatment
-from models import Base
+from models import Base, Users
 from portfolio_strategy_service import (
     ACK_ACTIVE,
     ACK_NEEDS_UPDATE,
@@ -27,6 +27,7 @@ from portfolio_strategy_service import (
     QUALITY_STRONG,
     QUALITY_WEAK,
     AccountPositionInput,
+    MarketRegimeSnapshot,
     PortfolioStrategyService,
     StockTechnicals,
     build_user_conviction,
@@ -198,40 +199,40 @@ class TestTechnicalsAndCoreEvaluation(unittest.TestCase):
         ev_none = evaluate_momentum_position("AMD", None, 100.0, _make_tech())
         self.assertEqual(ev_none.rule_name, "PRICE_UNAVAILABLE")
 
-        # 2. MACD Bearish Cross while up >= 15% -> MOMENTUM_MACD_EXHAUSTION (URGENT)
+        # 2. MACD Bearish Cross while up >= 20% (Standard Leash) -> MOMENTUM_MACD_EXHAUSTION (URGENT)
         ev_macd = evaluate_momentum_position(
             "AMD", live_price=125.0, avg_cost=100.0,
             technicals=_make_tech(macd_line=-0.5, macd_signal=0.8, atr_14=2.0),
         )
         self.assertEqual(ev_macd.rule_name, "MOMENTUM_MACD_EXHAUSTION")
         self.assertEqual(ev_macd.priority, PRIORITY_URGENT)
-        self.assertAlmostEqual(ev_macd.trailing_stop_pct, 5.0, places=1)
+        self.assertAlmostEqual(ev_macd.trailing_stop_pct, 8.0, places=1)
         self.assertLess(ev_macd.trigger_price, 125.0)
 
-        # 3. Rocket Ride (>= 50% gain, bullish MACD)
+        # 3. Rocket Ride (>= 70% gain on Standard Leash, bullish MACD)
         ev_rocket = evaluate_momentum_position(
-            "AMD", live_price=160.0, avg_cost=100.0,
+            "AMD", live_price=175.0, avg_cost=100.0,
             technicals=_make_tech(macd_line=2.0, macd_signal=1.0, atr_14=3.0),
         )
         self.assertEqual(ev_rocket.rule_name, "MOMENTUM_ROCKET_RIDE")
-        self.assertAlmostEqual(ev_rocket.trailing_stop_pct, 6.0, places=1)
+        self.assertAlmostEqual(ev_rocket.trailing_stop_pct, 8.0, places=1)
 
-        # 4. Strong Runner (>= 30% gain)
+        # 4. Strong Runner (>= 40% gain on Standard Leash)
         ev_runner = evaluate_momentum_position(
-            "AMD", live_price=135.0, avg_cost=100.0,
+            "AMD", live_price=145.0, avg_cost=100.0,
             technicals=_make_tech(macd_line=2.0, macd_signal=1.0, atr_14=2.0),
         )
         self.assertEqual(ev_runner.rule_name, "MOMENTUM_STRONG_RUNNER")
-        self.assertAlmostEqual(ev_runner.trailing_stop_pct, 8.0, places=1)
+        self.assertAlmostEqual(ev_runner.trailing_stop_pct, 10.0, places=1)
 
-        # 5. Profit Ratchet (>= 15% gain) + ATR floor clamping on high-volatility stock
-        # ATR = 15 on $120 price -> 1.5 * 15 / 120 = 18.75% > 10% base
+        # 5. Profit Ratchet (>= 20% gain on Standard Leash) + 2.0x ATR floor clamping on high-volatility stock
+        # ATR = 15 on $120 price -> 2.0 * 15 / 120 = 25.0% > 12% base
         ev_ratchet = evaluate_momentum_position(
             "AMD", live_price=120.0, avg_cost=100.0,
             technicals=_make_tech(macd_line=2.0, macd_signal=1.0, atr_14=15.0),
         )
         self.assertEqual(ev_ratchet.rule_name, "MOMENTUM_PROFIT_RATCHET")
-        self.assertAlmostEqual(ev_ratchet.trailing_stop_pct, 18.75, places=2)
+        self.assertAlmostEqual(ev_ratchet.trailing_stop_pct, 25.0, places=2)
 
         # 6. Present-Tense Downside Plan (already down -15% below avg cost & below declining 50 SMA)
         # MUST produce a fresh floor strictly BELOW live_price (never a stale stop above price!)
@@ -638,9 +639,10 @@ class TestBundleAStrategyFixesThesisAndGameplan(unittest.TestCase):
         from portfolio_strategy_service import THESIS_EXIT_PLAN, THESIS_INTACT
 
         now = datetime(2026, 12, 19, 15, 0, tzinfo=timezone.utc)
+        # Structurally impaired: -26.9% off 52W High (700 -> 512) triggers Core Thesis Review
         tech_impaired = _make_tech(
             symbol="AMD", ema_20=458.0, sma_50=494.0, sma_50_slope_pct=-6.0,
-            sma_100=510.0, sma_200=452.0, high_52=658.0, low_10=420.0, atr_14=20.0,
+            sma_100=510.0, sma_200=452.0, high_52=700.0, low_10=420.0, atr_14=20.0,
             rsi_14=57.0, is_falling_knife=False,
         )
 
@@ -740,6 +742,336 @@ class TestBundleAStrategyFixesThesisAndGameplan(unittest.TestCase):
         self.assertEqual([i.id for i in self.svc.get_active_gameplan_items(self.user_a.id)], [item_a2.id])
         # User B still has their item untouched
         self.assertEqual([i.id for i in self.svc.get_active_gameplan_items(self.user_b.id)], [item_b1.id])
+
+
+class TestBundleCLogicCalibrationAndDoNotTrade(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(self.engine)
+        self.Session = sessionmaker(bind=self.engine)
+        self.session = self.Session()
+        self.user = Users(email="bundlec@example.com", role="user")
+        self.session.add(self.user)
+        self.session.commit()
+        self.svc = PortfolioStrategyService(self.session)
+
+    def tearDown(self):
+        self.session.close()
+        self.engine.dispose()
+
+    def test_do_not_trade_bucket_persistence_and_notes(self):
+        from portfolio_strategy_service import (
+            ASSIGNABLE_BUCKETS,
+            BUCKET_DO_NOT_TRADE,
+            THESIS_INTACT,
+        )
+
+        self.assertIn(BUCKET_DO_NOT_TRADE, ASSIGNABLE_BUCKETS)
+
+        # Assign to Core with a Thesis Decision, then move to Do Not Trade -> clears thesis decision
+        self.svc.set_user_category(self.user.id, "F", BUCKET_CORE)
+        self.svc.set_user_thesis_decision(self.user.id, "F", THESIS_INTACT, guardrail_price=10.50)
+        self.svc.set_user_ticker_notes(self.user.id, "F", "Wheel Strategy — selling monthly covered calls")
+
+        self.svc.set_user_category(self.user.id, "F", BUCKET_DO_NOT_TRADE)
+        cats = self.svc.get_user_categories(self.user.id)
+        self.assertEqual(cats["F"], BUCKET_DO_NOT_TRADE)
+        self.assertNotIn("F", self.svc.get_all_user_thesis_decisions(self.user.id))
+        notes = self.svc.get_all_user_notes(self.user.id)
+        self.assertIn("Wheel Strategy", notes["F"])
+
+        # Bulk assign also supports Do Not Trade
+        cnt = self.svc.bulk_set_user_categories(self.user.id, {"RGTI": BUCKET_DO_NOT_TRADE})
+        self.assertEqual(cnt, 1)
+        self.assertEqual(self.svc.get_user_categories(self.user.id)["RGTI"], BUCKET_DO_NOT_TRADE)
+
+    def test_multi_signal_pass1_and_sector_etf_relative_strength(self):
+        from fundamentals_service import FundamentalsSnapshot
+        from portfolio_strategy_service import resolve_sector_etf
+
+        self.assertEqual(resolve_sector_etf(sector="Technology"), "XLK")
+        self.assertEqual(resolve_sector_etf(sector_industry="Semiconductors"), "XLK")
+        self.assertEqual(resolve_sector_etf(sector="Financial Services"), "XLF")
+        self.assertEqual(resolve_sector_etf(sector="Energy"), "XLE")
+
+        now = datetime.now(timezone.utc)
+        regime = MarketRegimeSnapshot(
+            spy_price=580.0, spy_sma_50=590.0, spy_sma_200=560.0,
+            spy_ret_1d_pct=-0.5, spy_ret_20d_pct=-6.0, spy_ret_60d_pct=-2.0,
+            spy_trend_label="🟡 Pullback", vix_level=24.0, vix_5d_change_pct=12.0,
+            iwm_vs_spy_1d_pct=-0.2, iwm_vs_spy_20d_pct=-1.0, breadth_label="🟡 Mixed",
+            fetched_at=now, is_available=True,
+            sector_ret_20d={"XLK": -8.0},
+        )
+        q_strong = QuantRatingResult(
+            raw_symbol="MU", matched_symbol="MU", asset_class="STOCK", name="Micron",
+            quant_rating=4.85, sa_analyst_rating=4.2, wall_street_rating=4.5,
+            quant_ranking=5, uploaded_at=now, is_stale=False, is_available=True,
+            sector_industry="Semiconductors",
+            metrics={"factor_grades": {"growth": "A", "profitability": "A-", "eps_revisions": "A+"}},
+        )
+        fund_strong = FundamentalsSnapshot(
+            raw_symbol="MU", provider_symbol="MU", fetched_at=now, is_available=True,
+            sector="Technology", industry="Semiconductors",
+            recommendation_mean=1.6, analyst_count=28,
+        )
+        # Stock down -4% over 20d while SPY -6% and XLK -8% -> Outperforming both!
+        tech_mu = StockTechnicals(
+            symbol="MU", bar_count=250, latest_bar_date="2026-12-18",
+            ema_20=102.0, sma_50=100.0, sma_50_slope_pct=1.0,
+            sma_100=96.0, sma_200=92.0, high_52=120.0, rsi_14=55.0,
+            macd_line=1.2, macd_signal=0.8, atr_14=3.0, adx_14=24.0, plus_di=28.0, minus_di=18.0,
+            is_falling_knife=False, trend_label="📈 Bullish Uptrend",
+            fetched_at=now, is_available=True, low_10=99.0, high_20=110.0,
+            ret_20d_pct=-4.0, ret_60d_pct=2.0,
+        )
+        p1 = evaluate_pass1_quality(
+            "MU", 105.0, tech_mu, quant_rating_result=q_strong, market_regime=regime, fundamentals=fund_strong
+        )
+        self.assertEqual(p1.quality_grade, QUALITY_STRONG)
+        self.assertIsNotNone(p1.composite_score)
+        self.assertGreaterEqual(p1.composite_score, 4.0)
+        self.assertIsNotNone(p1.analyst_consensus_score)
+        self.assertGreaterEqual(p1.analyst_consensus_score, 4.0)
+        self.assertIsNotNone(p1.factor_health_score)
+        self.assertGreaterEqual(p1.factor_health_score, 4.3)
+        self.assertEqual(p1.sector_etf, "XLK")
+        self.assertAlmostEqual(p1.rs_sector_20d_pct, 4.0, places=1)
+        self.assertEqual(p1.rs_sector_label, "Outperforming")
+
+        # Partial missing data (no Quant, no Factor Grades) still re-normalizes cleanly over Yahoo + RS
+        p1_partial = evaluate_pass1_quality(
+            "MU", 105.0, tech_mu, quant_rating_result=None, market_regime=regime, fundamentals=fund_strong
+        )
+        self.assertIsNotNone(p1_partial.composite_score)
+        self.assertEqual(p1_partial.quality_grade, QUALITY_STRONG)
+
+    def test_market_and_sector_aware_core_thesis_review_triggers(self):
+        from fundamentals_service import FundamentalsSnapshot
+
+        now = datetime.now(timezone.utc)
+        stressed_regime = MarketRegimeSnapshot(
+            spy_price=550.0, spy_sma_50=585.0, spy_sma_200=560.0,
+            spy_ret_1d_pct=-1.2, spy_ret_20d_pct=-10.0, spy_ret_60d_pct=-8.0,
+            spy_trend_label="🔴 Downtrend", vix_level=29.0, vix_5d_change_pct=35.0,
+            iwm_vs_spy_1d_pct=-0.5, iwm_vs_spy_20d_pct=-2.0, breadth_label="🔴 Narrow",
+            fetched_at=now, is_available=True,
+            sector_ret_20d={"XLK": -14.0},
+        )
+        fund_tech = FundamentalsSnapshot(
+            raw_symbol="AVGO", provider_symbol="AVGO", fetched_at=now, is_available=True,
+            sector="Technology", recommendation_mean=1.7, analyst_count=30,
+        )
+        q_ok = QuantRatingResult(
+            raw_symbol="AVGO", matched_symbol="AVGO", asset_class="STOCK", name="Broadcom",
+            quant_rating=4.5, sa_analyst_rating=4.0, wall_street_rating=4.5,
+            quant_ranking=12, uploaded_at=now, is_stale=False, is_available=True,
+        )
+
+        # Case 1: Down -26% off 52W high & slightly below 200 SMA during a broad -10% SPY / -14% XLK selloff,
+        # BUT stock is only down -8% over 20d (outperforming SPY by +2% and XLK by +6%) -> NO false Thesis Review!
+        tech_outperf_dip = StockTechnicals(
+            symbol="AVGO", bar_count=250, latest_bar_date="2026-12-18",
+            ema_20=145.0, sma_50=155.0, sma_50_slope_pct=-2.0,
+            sma_100=160.0, sma_200=152.0, high_52=200.0, rsi_14=46.0,
+            macd_line=-1.0, macd_signal=-2.0, atr_14=5.0, adx_14=20.0, plus_di=20.0, minus_di=22.0,
+            is_falling_knife=False, trend_label="🔄 Early Recovery",
+            fetched_at=now, is_available=True, low_10=138.0, high_20=154.0,
+            ret_20d_pct=-8.0, ret_60d_pct=-12.0,
+        )
+        p1_ok = evaluate_pass1_quality(
+            "AVGO", 148.0, tech_outperf_dip, quant_rating_result=q_ok,
+            market_regime=stressed_regime, fundamentals=fund_tech,
+        )
+        ev_no_false = evaluate_core_position(
+            "AVGO", live_price=148.0, technicals=tech_outperf_dip,
+            quant_rating_result=q_ok, pass1=p1_ok, fundamentals=fund_tech,
+        )
+        self.assertNotEqual(ev_no_false.rule_name, "CORE_THESIS_REVIEW")
+
+        # Case 2: Same -26% dip, but lagging SPY by -8% AND lagging XLK by -4% -> DOES trigger Thesis Review!
+        tech_laggard = StockTechnicals(
+            symbol="AVGO", bar_count=250, latest_bar_date="2026-12-18",
+            ema_20=156.0, sma_50=165.0, sma_50_slope_pct=-3.0,
+            sma_100=170.0, sma_200=152.0, high_52=200.0, rsi_14=34.0,
+            macd_line=-4.0, macd_signal=-2.0, atr_14=5.0, adx_14=26.0, plus_di=14.0, minus_di=32.0,
+            is_falling_knife=True, trend_label="🔪 Falling Knife",
+            fetched_at=now, is_available=True, low_10=144.0, high_20=168.0,
+            ret_20d_pct=-18.0, ret_60d_pct=-22.0,
+        )
+        p1_lag = evaluate_pass1_quality(
+            "AVGO", 148.0, tech_laggard, quant_rating_result=q_ok,
+            market_regime=stressed_regime, fundamentals=fund_tech,
+        )
+        ev_lag = evaluate_core_position(
+            "AVGO", live_price=148.0, technicals=tech_laggard,
+            quant_rating_result=q_ok, pass1=p1_lag, fundamentals=fund_tech,
+        )
+        self.assertEqual(ev_lag.rule_name, "CORE_THESIS_REVIEW")
+
+        # Case 3: Catastrophic -36% off 52W High ALWAYS fires Thesis Review even if outperforming
+        tech_catastrophic = StockTechnicals(
+            symbol="AVGO", bar_count=250, latest_bar_date="2026-12-18",
+            ema_20=126.0, sma_50=135.0, sma_50_slope_pct=-4.0,
+            sma_100=150.0, sma_200=140.0, high_52=200.0, rsi_14=42.0,
+            macd_line=-1.0, macd_signal=-2.0, atr_14=5.0, adx_14=22.0, plus_di=18.0, minus_di=25.0,
+            is_falling_knife=False, trend_label="📉 Downtrend",
+            fetched_at=now, is_available=True, low_10=120.0, high_20=134.0,
+            ret_20d_pct=-8.0, ret_60d_pct=-20.0,
+        )
+        ev_cat = evaluate_core_position(
+            "AVGO", live_price=128.0, technicals=tech_catastrophic,
+            quant_rating_result=q_ok, pass1=p1_ok, fundamentals=fund_tech,
+        )
+        self.assertEqual(ev_cat.rule_name, "CORE_THESIS_REVIEW")
+
+        # Case 4: Fundamental Wall Street downgrade (rec_mean=3.8 => 2.2/5 < 2.8 with >= 5 analysts) ALWAYS fires
+        fund_downgrade = FundamentalsSnapshot(
+            raw_symbol="AVGO", provider_symbol="AVGO", fetched_at=now, is_available=True,
+            sector="Technology", recommendation_mean=3.8, analyst_count=12,
+        )
+        ev_ws = evaluate_core_position(
+            "AVGO", live_price=185.0, technicals=_make_tech(sma_200=160.0, high_52=200.0),
+            quant_rating_result=q_ok, fundamentals=fund_downgrade,
+        )
+        self.assertEqual(ev_ws.rule_name, "CORE_THESIS_REVIEW")
+
+    def test_conviction_scaled_momentum_leash_and_decisive_50sma_check(self):
+        from portfolio_strategy_service import build_user_conviction
+
+        now = datetime.now(timezone.utc)
+        conv_high = build_user_conviction(5, now, as_of_utc=now)
+        conv_low = build_user_conviction(2, now, as_of_utc=now)
+        conv_none = build_user_conviction(None, None, as_of_utc=now)
+
+        # Up +26% with bearish MACD cross & ATR = 3.0 on $126 price
+        tech_macd = _make_tech(macd_line=-0.4, macd_signal=0.6, atr_14=3.0)
+
+        # High Conviction (5/5): Wide Leash -> NO MACD hair-trigger stop; trails at 14% (Wide Tier 1 >= +25%)
+        ev_hi = evaluate_momentum_position("NVDA", 126.0, 100.0, tech_macd, conviction=conv_high)
+        self.assertEqual(ev_hi.rule_name, "MOMENTUM_PROFIT_RATCHET")
+        self.assertAlmostEqual(ev_hi.trailing_stop_pct, 14.0, places=1)
+        self.assertIn("Wide Leash", ev_hi.leash_label)
+
+        # Not Rated (Standard Leash): MACD hair-trigger fires at 8.0%
+        ev_std = evaluate_momentum_position("NVDA", 126.0, 100.0, tech_macd, conviction=conv_none)
+        self.assertEqual(ev_std.rule_name, "MOMENTUM_MACD_EXHAUSTION")
+        self.assertAlmostEqual(ev_std.trailing_stop_pct, 8.0, places=1)
+        self.assertIn("Standard Leash", ev_std.leash_label)
+
+        # Low Conviction (2/5): Tight Leash -> MACD hair-trigger fires at 6.0% (1.5*3/126 = 3.6% < 6.0%)
+        ev_lo = evaluate_momentum_position("NVDA", 126.0, 100.0, tech_macd, conviction=conv_low)
+        self.assertEqual(ev_lo.rule_name, "MOMENTUM_MACD_EXHAUSTION")
+        self.assertAlmostEqual(ev_lo.trailing_stop_pct, 6.0, places=1)
+        self.assertIn("Tight Leash", ev_lo.leash_label)
+
+        # Tiny wick below 50 SMA (live=99.0 vs sma_50=100.0, atr_14=3.0 -> only 0.33x ATR below 50 SMA)
+        # while still above -10% cost stop -> should NOT whipsaw into URGENT MOMENTUM_DOWNSIDE_PLAN!
+        tech_tiny_wick = _make_tech(
+            ema_20=99.5, sma_50=100.0, sma_50_slope_pct=-0.3,
+            low_10=96.0, atr_14=3.0, is_falling_knife=False,
+        )
+        ev_wick = evaluate_momentum_position("NVDA", 99.0, 100.0, tech_tiny_wick, conviction=conv_none)
+        self.assertEqual(ev_wick.rule_name, "MOMENTUM_ACTIVE_PROTECTION")
+        self.assertEqual(ev_wick.priority, PRIORITY_ON_TRACK)
+
+    def test_confirmed_core_thesis_natural_bracket_copy(self):
+        from portfolio_strategy_service import THESIS_INTACT
+
+        now = datetime(2026, 12, 19, 15, 0, tzinfo=timezone.utc)
+        tech_rec = _make_tech(
+            symbol="AMD", ema_20=458.0, sma_50=494.0, sma_50_slope_pct=-6.0,
+            sma_100=510.0, sma_200=452.0, high_52=700.0, low_10=420.0, atr_14=20.0,
+            rsi_14=57.0, is_falling_knife=False,
+        )
+        ev = evaluate_core_position(
+            "AMD", live_price=512.0, technicals=tech_rec,
+            thesis_status=THESIS_INTACT, thesis_guardrail_price=452.0,
+            thesis_decided_at=now - timedelta(days=3), as_of_utc=now,
+        )
+        self.assertEqual(ev.rule_name, "CORE_THESIS_CONFIRMED")
+        self.assertNotIn("Confirm whether your thesis", ev.position_plan)
+        self.assertIn("Thesis confirmed", ev.position_plan)
+        self.assertIn("holding existing shares", ev.position_plan)
+        self.assertIn("452.00", ev.position_plan)
+        self.assertIn("Since the thesis is intact", ev.forward_add_note)
+
+    def test_mu_strong_recovery_and_ijr_pass3_sync(self):
+        from fundamentals_service import FundamentalsSnapshot
+        from portfolio_strategy_service import QUALITY_NEUTRAL
+
+        now = datetime.now(timezone.utc)
+        regime = MarketRegimeSnapshot(
+            spy_price=590.0, spy_sma_50=585.0, spy_sma_200=560.0,
+            spy_ret_1d_pct=0.2, spy_ret_20d_pct=-1.0, spy_ret_60d_pct=2.0,
+            spy_trend_label="🟢 Bullish", vix_level=18.0, vix_5d_change_pct=-3.0,
+            iwm_vs_spy_1d_pct=0.0, iwm_vs_spy_20d_pct=-0.5, breadth_label="🟡 Mixed",
+            fetched_at=now, is_available=True,
+            sector_ret_20d={"XLK": 1.8},
+        )
+
+        # Scenario 1: MU — -35.7% off 52W High ($1,254.61 -> $806.37), but surging +14.9% vs SPY,
+        # +12.1% vs XLK, Quant 4.99, Composite ~4.7/5, above 20 EMA & 200 SMA (Early Recovery), Conv 5/5
+        tech_mu = StockTechnicals(
+            symbol="MU", bar_count=250, latest_bar_date="2026-12-19",
+            ema_20=760.0, sma_50=790.0, sma_50_slope_pct=-4.0,
+            sma_100=860.0, sma_200=740.0, high_52=1254.61, rsi_14=58.0,
+            macd_line=5.0, macd_signal=-2.0, atr_14=32.0, adx_14=22.0, plus_di=30.0, minus_di=18.0,
+            is_falling_knife=False, trend_label="🔄 Early Recovery",
+            fetched_at=now, is_available=True, low_10=710.0, high_20=860.0,
+            ret_20d_pct=13.9, ret_60d_pct=-8.0,
+        )
+        q_mu = QuantRatingResult(
+            raw_symbol="MU", matched_symbol="MU", asset_class="STOCK", name="Micron",
+            quant_rating=4.99, sa_analyst_rating=4.5, wall_street_rating=4.7,
+            quant_ranking=1, uploaded_at=now, is_stale=False, is_available=True,
+            sector_industry="Semiconductors",
+            metrics={"factor_grades": {"growth": "A+", "profitability": "A", "eps_revisions": "A+"}},
+        )
+        f_mu = FundamentalsSnapshot(
+            raw_symbol="MU", provider_symbol="MU", fetched_at=now, is_available=True,
+            sector="Technology", recommendation_mean=1.4, analyst_count=35,
+            target_mean_price=1300.0,
+        )
+        conv_5 = build_user_conviction(5, now, as_of_utc=now)
+
+        p1_mu = evaluate_pass1_quality(
+            "MU", 806.37, tech_mu, quant_rating_result=q_mu,
+            market_regime=regime, conviction=conv_5, fundamentals=f_mu,
+        )
+        self.assertEqual(p1_mu.quality_grade, QUALITY_STRONG)
+        self.assertIn("Recovering", p1_mu.quality_badge)
+        self.assertIsNone(p1_mu.divergence_warning)
+        self.assertGreaterEqual(p1_mu.composite_score, 4.4)
+
+        ev_mu = evaluate_core_position(
+            "MU", 806.37, tech_mu, quant_rating_result=q_mu,
+            pass1=p1_mu, fundamentals=f_mu,
+        )
+        self.assertNotEqual(ev_mu.rule_name, "CORE_THESIS_REVIEW")
+
+        # Scenario 2: IJR — slightly below 200 SMA with mild -2.4% RS vs SPY (above -5% trigger).
+        # Pass 1 should be Neutral/Watch (not Weak), and Pass 3 MUST NOT force an orphaned Thesis Review!
+        tech_ijr = StockTechnicals(
+            symbol="IJR", bar_count=250, latest_bar_date="2026-12-19",
+            ema_20=132.0, sma_50=136.56, sma_50_slope_pct=-1.5,
+            sma_100=137.0, sma_200=137.14, high_52=146.0, rsi_14=46.0,
+            macd_line=-0.5, macd_signal=-0.8, atr_14=2.2, adx_14=18.0, plus_di=20.0, minus_di=22.0,
+            is_falling_knife=False, trend_label="📉 Below 50 SMA",
+            fetched_at=now, is_available=True, low_10=127.6, high_20=136.0,
+            ret_20d_pct=-3.4, ret_60d_pct=-2.0,
+        )
+        p1_ijr = evaluate_pass1_quality("IJR", 133.50, tech_ijr, market_regime=regime)
+        self.assertEqual(p1_ijr.quality_grade, QUALITY_NEUTRAL)
+        p2_ijr = evaluate_pass2_technicals("IJR", 133.50, tech_ijr, bucket=BUCKET_CORE)
+        ev_ijr = evaluate_core_position("IJR", 133.50, tech_ijr, pass1=p1_ijr)
+        ap_ijr = evaluate_pass3_account_execution(
+            "IJR", BUCKET_CORE, 133.50,
+            AccountPositionInput(1, "ROTH", "ROTH", 50.0, 125.0, 6250.0),
+            tech_ijr, p1_ijr, p2_ijr, market_regime=regime,
+        )
+        self.assertEqual(ev_ijr.rule_name, ap_ijr.rule_name)
+        self.assertNotEqual(ap_ijr.rule_name, "CORE_THESIS_REVIEW")
 
 
 if __name__ == "__main__":

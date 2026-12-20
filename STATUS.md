@@ -58,6 +58,12 @@ The previous iteration of this app was over-engineered. We are doing a "Soft Res
   - Built shared 48-hour rate-limited `fundamentals_service.py` (`ticker_fundamentals_cache`, `0.25s` pacing, 15-symbol batch cap, 5-min Stock Detail manual refresh cooldown, never busted by Refresh Prices).
   - Built 3-tier `security_guardrails.py` classifier (Tier 1 MLPs / K-1 Commodity LPs / Foreign UCITS PFICs; Tier 2 Option-Income ROC / Foreign OTC `$50` fee / Micro-Caps; Tier 3 **⚡ Leveraged ETFs**, REITs, BDCs, Royalty Trusts, ADRs, 1099 MLP ETFs) + Admin Overrides (`security_flag_overrides`) on Settings.
   - Upgraded **Stock Detail** (`pages/6_Stock_Detail.py`), rebuilt **🔍 Discovery** (`pages/4_Discovery.py`) with instant Postgres screening + per-tier guardrail toggles + capped Top-15 live enrichment, and added guardrail/tax-location pills to **Portfolio** (`pages/1_Portfolio.py`).
+- [x] **Bundle C — Strategy Logic Calibration, Multi-Signal Pass 1 & `🔒 Do Not Trade` Bucket:**
+  - Added **`🔒 Do Not Trade`** bucket (`BUCKET_DO_NOT_TRADE`) across Portfolio Inbox, Bulk Manage, Stock Detail, and a dedicated quiet Portfolio tab (zero stops/triggers, excluded from Action Center and daily OHLCV fetches) for Wheel Strategy and multi-year untouchable holds.
+  - Added **SPDR Sector ETF Relative Strength** (`XLK`–`XLC`) fetched once per Eastern day alongside `SPY`/`IWM`/`^VIX` and upgraded **Pass 1** into a fail-closed weighted **Multi-Signal Quality Scorecard** (40% Quant + 25% Wall Street & SA Analyst Consensus + 15% SA Factor Health + 20% RS vs SPY/Sector & 200 SMA).
+  - Upgraded **Core Thesis Review** triggers to be **market- & sector-aware** (technical `-25%` drawdown / below-200-SMA triggers suppress false alarms during broad market selloffs unless lagging SPY & not outperforming sector; catastrophic `-35%+` and fundamental downgrades always fire).
+  - Implemented **Conviction-Scaled Momentum Leashes** (High Conviction `4–5` Wide `2.5× ATR` no MACD hair-trigger; Neutral/Not Rated Standard `2.0× ATR`; Low Conviction `1–2` Tight `1.5× ATR`) and decisive 50-SMA breakdown filtering.
+  - Renamed Core/Momentum card bottom plans to **`🛡️ Existing Shares Plan`** and **`➕ Adding Capital Plan`** with natural present-tense bracket copy when Thesis Intact is confirmed.
 - [ ] **Part 3 — Market Breadth Oscillator & Discovery Watchlists:** Persist MarketEdge Oscillator & Recovery Confidence Score in `market_regime` (manual scan / scheduled job) and build Discovery Watchlists & Next-Dollar Ranking.
 
 ## Phase 5: Options Strategy Engine (Future Vision)

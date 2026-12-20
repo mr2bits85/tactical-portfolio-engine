@@ -25,6 +25,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from auth import get_current_user, get_or_create_user_record
 from csv_parser import ASSET_CASH, ASSET_EQUITY, ASSET_OPTION
 from database import SessionLocal
+from fundamentals_service import FundamentalsService
 from market_data_service import (
     DEFAULT_MAX_AGE_MINUTES,
     EASTERN_TZ,
@@ -37,6 +38,7 @@ from portfolio_strategy_service import (
     ACK_NEEDS_UPDATE,
     ASSIGNABLE_BUCKETS,
     BUCKET_CORE,
+    BUCKET_DO_NOT_TRADE,
     BUCKET_MOMENTUM,
     BUCKET_UNASSIGNED,
     CONVICTION_LABELS,
@@ -71,6 +73,7 @@ from portfolio_strategy_service import (
     evaluate_pass1_quality,
     evaluate_pass2_technicals,
     evaluate_pass3_account_execution,
+    resolve_sector_etf,
 )
 from quant_ratings_service import (
     QUANT_RATING_MAX_AGE_DAYS,
@@ -79,6 +82,7 @@ from quant_ratings_service import (
 )
 from security_guardrails import (
     FLAG_BDC,
+    FLAG_LEVERAGED_ETF,
     FLAG_REIT,
     SecurityGuardrailResult,
     SecurityGuardrailService,
@@ -205,35 +209,82 @@ def _aggregate_equity_positions(equity_rows: List[Any]) -> Dict[str, Dict[str, A
 def _get_cached_market_regime(
     market_service: MarketDataService,
     force_refresh: bool,
+    sector_etfs: Optional[List[str]] = None,
 ) -> MarketRegimeSnapshot:
     """
-    Fetch lightweight macro benchmarks (SPY, IWM, ^VIX) once per Eastern day in
-    session state for the Market Regime strip and Relative Strength vs. SPY.
+    Fetch lightweight macro benchmarks (SPY, IWM, ^VIX) plus needed SPDR Sector ETFs
+    once per Eastern day in session state for the Market Regime strip and Relative Strength.
     """
     today_et = datetime.now(timezone.utc).astimezone(EASTERN_TZ).strftime("%Y-%m-%d")
+    requested_etfs = sorted({(e or "").strip().upper() for e in (sector_etfs or []) if e and str(e).strip()})
     cache_key = "market_regime_cache_v1"
     cached = st.session_state.get(cache_key)
-    if cached is not None and not force_refresh and cached.get("date") == today_et:
-        return cached["regime"]
 
-    benchmarks = ["SPY", "IWM", "^VIX"]
+    if cached is not None and not force_refresh and cached.get("date") == today_et:
+        cached_etfs = set(cached.get("sector_etfs") or set())
+        missing_etfs = [e for e in requested_etfs if e not in cached_etfs]
+        if not missing_etfs:
+            return cached["regime"]
+        raw_dfs = dict(cached.get("raw_dfs") or {})
+        if raw_dfs:
+            extra_res = market_service.get_historical_data_batch(
+                missing_etfs,
+                period="3mo",
+                interval="1d",
+                broker_name=None,
+            )
+            for etf in missing_etfs:
+                r = extra_res.get(etf)
+                if r and r.is_available:
+                    raw_dfs[etf] = r.data
+            all_etfs = cached_etfs | set(missing_etfs)
+            sector_dfs = {e: raw_dfs[e] for e in all_etfs if e in raw_dfs}
+            regime = compute_market_regime(
+                spy_df=raw_dfs.get("SPY"),
+                iwm_df=raw_dfs.get("IWM"),
+                vix_df=raw_dfs.get("^VIX"),
+                fetched_at=cached.get("fetched_at"),
+                sector_dfs=sector_dfs,
+            )
+            st.session_state[cache_key] = {
+                "date": today_et,
+                "regime": regime,
+                "sector_etfs": all_etfs,
+                "raw_dfs": raw_dfs,
+                "fetched_at": cached.get("fetched_at"),
+            }
+            return regime
+
+    benchmarks = ["SPY", "IWM", "^VIX"] + [e for e in requested_etfs if e not in ("SPY", "IWM", "^VIX")]
     batch_res = market_service.get_historical_data_batch(
         benchmarks,
         period="2y",
         interval="1d",
         broker_name=None,
     )
+    raw_dfs = {
+        sym: res.data
+        for sym, res in batch_res.items()
+        if res is not None and res.is_available and res.data is not None
+    }
     spy_res = batch_res.get("SPY")
-    iwm_res = batch_res.get("IWM")
-    vix_res = batch_res.get("^VIX")
+    fetched_at = spy_res.fetched_at if spy_res else None
+    sector_dfs = {e: raw_dfs[e] for e in requested_etfs if e in raw_dfs}
 
     regime = compute_market_regime(
-        spy_df=spy_res.data if (spy_res and spy_res.is_available) else None,
-        iwm_df=iwm_res.data if (iwm_res and iwm_res.is_available) else None,
-        vix_df=vix_res.data if (vix_res and vix_res.is_available) else None,
-        fetched_at=spy_res.fetched_at if spy_res else None,
+        spy_df=raw_dfs.get("SPY"),
+        iwm_df=raw_dfs.get("IWM"),
+        vix_df=raw_dfs.get("^VIX"),
+        fetched_at=fetched_at,
+        sector_dfs=sector_dfs,
     )
-    st.session_state[cache_key] = {"date": today_et, "regime": regime}
+    st.session_state[cache_key] = {
+        "date": today_et,
+        "regime": regime,
+        "sector_etfs": set(requested_etfs),
+        "raw_dfs": raw_dfs,
+        "fetched_at": fetched_at,
+    }
     return regime
 
 
@@ -303,7 +354,7 @@ def _format_tax_label(tax_treatment: Optional[str]) -> str:
 
 
 def _build_pass_badges_html(pass1: Pass1QualityResult, pass2: Pass2TechnicalResult) -> str:
-    """Build flat HTML badges for Pass 1 Quality, Relative Strength vs. SPY, Pass 2 Posture, and Conviction."""
+    """Build flat HTML badges for Pass 1 Quality (w/ Composite Score), RS vs SPY & Sector ETF, Pass 2 Posture, and Conviction."""
     if pass1.quality_grade == QUALITY_STRONG:
         q_cls = "pass-strong"
     elif pass1.quality_grade == QUALITY_WEAK:
@@ -311,8 +362,9 @@ def _build_pass_badges_html(pass1: Pass1QualityResult, pass2: Pass2TechnicalResu
     else:
         q_cls = "pass-neutral"
 
+    score_suffix = f" ({pass1.composite_score:.1f}/5)" if pass1.composite_score is not None else ""
     badges: List[str] = [
-        f'<span class="action-badge {q_cls}">P1: {html.escape(pass1.quality_badge)}</span>'
+        f'<span class="action-badge {q_cls}">P1: {html.escape(pass1.quality_badge)}{html.escape(score_suffix)}</span>'
     ]
 
     if pass1.rs_label == "Outperforming":
@@ -325,6 +377,15 @@ def _build_pass_badges_html(pass1: Pass1QualityResult, pass2: Pass2TechnicalResu
     if pass1.rs_20d_pct is not None:
         rs_txt = f"RS vs SPY: {pass1.rs_20d_pct:+.1f}% ({pass1.rs_label})"
         badges.append(f'<span class="action-badge {rs_cls}">{html.escape(rs_txt)}</span>')
+
+    if pass1.sector_etf and pass1.rs_sector_20d_pct is not None:
+        sec_cls = (
+            "rs-out"
+            if pass1.rs_sector_label == "Outperforming"
+            else ("rs-lag" if pass1.rs_sector_label == "Lagging" else "rs-in")
+        )
+        sec_txt = f"vs {pass1.sector_etf}: {pass1.rs_sector_20d_pct:+.1f}%"
+        badges.append(f'<span class="action-badge {sec_cls}">{html.escape(sec_txt)}</span>')
 
     posture_cls = "posture-recovery" if pass2.posture == POSTURE_RECOVERY else "posture"
     badges.append(f'<span class="action-badge {posture_cls}">P2: {html.escape(pass2.posture_badge)}</span>')
@@ -426,6 +487,21 @@ def _build_guardrail_badges_html(
     return "".join(parts)
 
 
+def _build_missing_data_badge_html(
+    quant_res: Optional[QuantRatingResult],
+    fund_snap: Optional[Any],
+) -> str:
+    """Return an explicit amber warning pill whenever a holding is missing fresh Quant or WS/Sector cache."""
+    missing: List[str] = []
+    if fund_snap is None or not getattr(fund_snap, "is_available", False) or getattr(fund_snap, "is_stale", False):
+        missing.append("WS/Sector Cache")
+    if quant_res is None or not quant_res.is_available:
+        missing.append("Quant")
+    if not missing:
+        return ""
+    return f'<span class="action-badge changed">⚠️ Partial Data: No {html.escape(" / ".join(missing))}</span>'
+
+
 def _render_core_action_card(
     pos: Dict[str, Any],
     quote: Optional[PriceQuote],
@@ -437,6 +513,7 @@ def _render_core_action_card(
     pass2: Pass2TechnicalResult,
     acct_plans: List[AccountExecutionPlan],
     guardrail: Optional[SecurityGuardrailResult] = None,
+    fund_snap: Optional[Any] = None,
 ) -> None:
     """Render a flat-HTML, non-truncating 3-Pass Core Stock Action Card styled via assets/style.css."""
     sym = pos["symbol"]
@@ -480,7 +557,17 @@ def _render_core_action_card(
     pl_str = _compute_pl_display(qty, total_basis, quote)
 
     quant_cls, quant_badge_text = classify_quant_rating(quant_res)
-    pass_badges_html = _build_pass_badges_html(pass1, pass2) + _build_guardrail_badges_html(guardrail, acct_plans)
+    leash_badge_html = (
+        f'<span class="action-badge leash">📏 {html.escape(evaluation.leash_label)}</span>'
+        if getattr(evaluation, "leash_label", None)
+        else ""
+    )
+    pass_badges_html = (
+        _build_pass_badges_html(pass1, pass2)
+        + leash_badge_html
+        + _build_guardrail_badges_html(guardrail, acct_plans)
+        + _build_missing_data_badge_html(quant_res, fund_snap)
+    )
 
     changed_badge_html = ""
     change_banner_html = ""
@@ -596,14 +683,14 @@ def _render_core_action_card(
         )
     )
     plan_grid_cls = "action-plan-grid plan-single" if is_exit_plan else "action-plan-grid"
-    plan_title = "✂️ Pass 3 Exit / Trim Plan" if is_exit_plan else "📌 Pass 3 Position Plan"
+    plan_title = "✂️ Exit / Trim Plan" if is_exit_plan else "🛡️ Existing Shares Plan"
     add_note_html = (
         ""
         if is_exit_plan
         else "".join(
             [
                 '<div class="action-plan-box">',
-                '<div class="action-plan-title">🔭 Forward-Looking Add Note</div>',
+                '<div class="action-plan-title">➕ Adding Capital Plan</div>',
                 f"<div>{html.escape(evaluation.forward_add_note)}</div>",
                 "</div>",
             ]
@@ -649,17 +736,17 @@ def _render_core_action_card(
             f'<span class="action-meta-item">Earnings: <strong>{html.escape(str(earnings_str))}</strong></span>',
             "</div>",
             f'<div class="{zone_strip_cls}">',
+            '<div class="zone-box zone-current">',
+            '<span class="zone-box-label">Current Live Price</span>',
+            f'<span class="zone-box-value">{html.escape(price_str)}</span>',
+            f'<span class="zone-box-sub">{html.escape(trend_str)}</span>',
+            "</div>",
             '<div class="zone-box zone-floor">',
             f'<span class="zone-box-label">{html.escape(floor_box_label)}</span>',
             f'<span class="zone-box-value">{html.escape(floor_val)}</span>',
             f'<span class="zone-box-sub">{html.escape(floor_sub)}</span>',
             "</div>",
             pullback_zone_html,
-            '<div class="zone-box zone-current">',
-            '<span class="zone-box-label">Current Live Price</span>',
-            f'<span class="zone-box-value">{html.escape(price_str)}</span>',
-            f'<span class="zone-box-sub">{html.escape(trend_str)}</span>',
-            "</div>",
             f'<div class="{fourth_box_cls}">',
             f'<span class="zone-box-label">{html.escape(fourth_label)}</span>',
             f'<span class="zone-box-value">{html.escape(fourth_val)}</span>',
@@ -691,6 +778,7 @@ def _render_momentum_action_card(
     acct_acks: Dict[int, AckEvaluation],
     card_priority: str,
     guardrail: Optional[SecurityGuardrailResult] = None,
+    fund_snap: Optional[Any] = None,
 ) -> None:
     """Render a flat-HTML, non-truncating 3-Pass Momentum Action Card styled via assets/style.css."""
     sym = pos["symbol"]
@@ -732,7 +820,17 @@ def _render_momentum_action_card(
     pl_str = _compute_pl_display(qty, total_basis, quote)
 
     quant_cls, quant_badge_text = classify_quant_rating(quant_res)
-    pass_badges_html = _build_pass_badges_html(pass1, pass2) + _build_guardrail_badges_html(guardrail, acct_plans)
+    leash_badge_html = (
+        f'<span class="action-badge leash">📏 {html.escape(evaluation.leash_label)}</span>'
+        if getattr(evaluation, "leash_label", None)
+        else ""
+    )
+    pass_badges_html = (
+        _build_pass_badges_html(pass1, pass2)
+        + leash_badge_html
+        + _build_guardrail_badges_html(guardrail, acct_plans)
+        + _build_missing_data_badge_html(quant_res, fund_snap)
+    )
 
     needs_update_reasons = [
         f"{ap.account_number}: {acct_acks[ap.account_id].reason}"
@@ -846,6 +944,11 @@ def _render_momentum_action_card(
             f'<span class="action-meta-item">Earnings: <strong>{html.escape(str(earnings_str))}</strong></span>',
             "</div>",
             '<div class="zone-strip">',
+            '<div class="zone-box zone-current">',
+            '<span class="zone-box-label">Current Live Price</span>',
+            f'<span class="zone-box-value">{html.escape(price_str)}</span>',
+            f'<span class="zone-box-sub">{html.escape(trend_str)}</span>',
+            "</div>",
             '<div class="zone-box zone-floor">',
             '<span class="zone-box-label">Active Stop / Floor</span>',
             f'<span class="zone-box-value">{html.escape(stop_val)}</span>',
@@ -856,11 +959,6 @@ def _render_momentum_action_card(
             f'<span class="zone-box-value">{html.escape(buy_val)}</span>',
             f'<span class="zone-box-sub">{html.escape(zones.buy_zone_label)}</span>',
             "</div>",
-            '<div class="zone-box zone-current">',
-            '<span class="zone-box-label">Current Live Price</span>',
-            f'<span class="zone-box-value">{html.escape(price_str)}</span>',
-            f'<span class="zone-box-sub">{html.escape(trend_str)}</span>',
-            "</div>",
             '<div class="zone-box">',
             f'<span class="zone-box-label">{html.escape(fourth_label)}</span>',
             f'<span class="zone-box-value">{html.escape(fourth_val)}</span>',
@@ -869,11 +967,11 @@ def _render_momentum_action_card(
             "</div>",
             '<div class="action-plan-grid">',
             '<div class="action-plan-box">',
-            '<div class="action-plan-title">📌 Pass 3 Broker Order &amp; Risk Plan</div>',
+            '<div class="action-plan-title">🛡️ Existing Shares Plan</div>',
             f"<div>{html.escape(eff_plan_text)}</div>",
             "</div>",
             '<div class="action-plan-box">',
-            '<div class="action-plan-title">🔭 Forward-Looking Add Note</div>',
+            '<div class="action-plan-title">➕ Adding Capital Plan</div>',
             f"<div>{html.escape(evaluation.forward_add_note)}</div>",
             "</div>",
             "</div>",
@@ -892,7 +990,7 @@ title_col, btn_col1, btn_col2 = st.columns([3.2, 1, 1])
 with title_col:
     st.title("📊 Portfolio Holdings")
     st.caption(
-        f"Segment holdings into **Core** (long leash) vs. **Momentum** (shorter leash). "
+        f"Segment holdings into **Core** (long leash), **Momentum** (conviction-scaled leash), or **Do Not Trade** (wheel / untouchable holds). "
         f"Live prices expire after {DEFAULT_MAX_AGE_MINUTES} min; Quant Ratings expire after {QUANT_RATING_MAX_AGE_DAYS} days (both fail closed). "
         "All times in Eastern Time (ET)."
     )
@@ -996,10 +1094,8 @@ try:
     user_categories = strategy_service.get_user_categories(current_user_id)
     user_convictions = strategy_service.get_all_user_convictions(current_user_id)
     user_thesis_decisions = strategy_service.get_all_user_thesis_decisions(current_user_id)
+    user_notes_map = strategy_service.get_all_user_notes(current_user_id)
     guardrail_overrides = SecurityGuardrailService(session).get_override_map()
-
-    market_regime = _get_cached_market_regime(market_service, force_refresh=force_refresh_all)
-    _render_market_regime_strip(market_regime)
 
     live_quotes: Dict[str, PriceQuote] = {}
     quant_ratings: Dict[str, QuantRatingResult] = {}
@@ -1021,9 +1117,10 @@ try:
 
     agg_equities = _aggregate_equity_positions(equity_only_rows)
 
-    # Partition symbols into Core, Momentum, Unassigned, and Dedicated (TQQQ)
+    # Partition symbols into Core, Momentum, Do Not Trade, Unassigned, and Dedicated (TQQQ)
     core_symbols: List[str] = []
     momentum_symbols: List[str] = []
+    do_not_trade_symbols: List[str] = []
     unassigned_symbols: List[str] = []
     dedicated_symbols: List[str] = []
 
@@ -1036,11 +1133,105 @@ try:
             core_symbols.append(sym)
         elif cat == BUCKET_MOMENTUM:
             momentum_symbols.append(sym)
+        elif cat == BUCKET_DO_NOT_TRADE:
+            do_not_trade_symbols.append(sym)
         else:
             unassigned_symbols.append(sym)
 
-    # Batch-fetch daily indicators once across all assigned Core + Momentum symbols
+    # Batch-fetch daily indicators ONLY for active Core + Momentum symbols (Do Not Trade excluded!)
     assigned_symbols = core_symbols + momentum_symbols
+    cached_fundamentals = (
+        FundamentalsService(session).get_fundamentals_batch(
+            assigned_symbols,
+            broker_name="Fidelity",
+            auto_fetch_missing=False,
+        )
+        if assigned_symbols
+        else {}
+    )
+    needed_sector_etfs: List[str] = []
+    for sym in assigned_symbols:
+        f_s = cached_fundamentals.get(sym)
+        q_s = quant_ratings.get(sym)
+        etf = resolve_sector_etf(
+            sector=f_s.sector if (f_s and f_s.is_available) else None,
+            sector_industry=q_s.sector_industry if q_s else None,
+        )
+        if etf and etf not in needed_sector_etfs:
+            needed_sector_etfs.append(etf)
+
+    market_regime = _get_cached_market_regime(
+        market_service,
+        force_refresh=force_refresh_all,
+        sector_etfs=needed_sector_etfs,
+    )
+    _render_market_regime_strip(market_regime)
+
+    # Explicit Data Completeness & Safe Rate-Limited Enrichment Bar for Core + Momentum Holdings
+    missing_fund_symbols = [
+        sym
+        for sym in assigned_symbols
+        if not (
+            cached_fundamentals.get(sym)
+            and cached_fundamentals[sym].is_available
+            and not cached_fundamentals[sym].is_stale
+        )
+    ]
+    if missing_fund_symbols:
+        n_miss = len(missing_fund_symbols)
+        batch_cap = 15
+        preview_syms = ", ".join(missing_fund_symbols[:10])
+        if n_miss > 10:
+            preview_syms += f" (+{n_miss - 10} more)"
+        enr_c1, enr_c2 = st.columns([3.7, 1.3])
+        with enr_c1:
+            st.warning(
+                f"⚠️ **Partial Data ({n_miss} / {len(assigned_symbols)} active holdings missing fresh Wall Street & Sector cache):** "
+                f"**{preview_syms}**. Pass 1 quality scores and sector-aware Core triggers are running without Wall Street consensus / Sector ETF context for these tickers."
+            )
+        with enr_c2:
+            st.write("")
+            enr_lbl = (
+                f"✨ Enrich All {n_miss} Holdings"
+                if n_miss <= batch_cap
+                else f"✨ Enrich Next {batch_cap} of {n_miss}"
+            )
+            if st.button(
+                enr_lbl,
+                type="primary",
+                use_container_width=True,
+                key="portfolio_enrich_missing_funds_btn",
+                help="Safely pulls Wall Street analyst ratings, targets & GICS sectors into the shared 48-hour Postgres cache (0.25s pacing, up to 15 per click).",
+            ):
+                to_pull = missing_fund_symbols[:batch_cap]
+                with st.spinner(
+                    f"Pulling Wall Street consensus & Sector data for {len(to_pull)} holding(s) (rate-limit paced)..."
+                ):
+                    refreshed_map = FundamentalsService(session).get_fundamentals_batch(
+                        to_pull,
+                        broker_name="Fidelity",
+                        auto_fetch_missing=True,
+                        max_uncached=batch_cap,
+                    )
+                ok_cnt = sum(
+                    1
+                    for s in to_pull
+                    if refreshed_map.get(s)
+                    and refreshed_map[s].is_available
+                    and not refreshed_map[s].is_stale
+                )
+                rem_cnt = max(0, n_miss - ok_cnt)
+                if rem_cnt > 0:
+                    st.session_state["portfolio_flash_msg"] = (
+                        f"✅ Enriched **{ok_cnt}** holding(s) with Wall Street consensus & Sector data "
+                        f"(**{rem_cnt}** remaining — click **Enrich** again to finish)."
+                    )
+                else:
+                    st.session_state["portfolio_flash_msg"] = (
+                        f"✅ Enriched **{ok_cnt}** holding(s) — all active Core & Momentum holdings now have fresh Wall Street & Sector data!"
+                    )
+                st.rerun()
+
     all_technicals = _get_cached_technicals(
         market_service=market_service,
         symbols=assigned_symbols,
@@ -1052,7 +1243,7 @@ try:
     if "portfolio_active_tab" not in st.session_state:
         st.session_state["portfolio_active_tab"] = "ALL"
     active_tab = st.session_state["portfolio_active_tab"]
-    if active_tab not in ("ALL", "CORE", "MOMENTUM", "OPTIONS"):
+    if active_tab not in ("ALL", "CORE", "MOMENTUM", "DO_NOT_TRADE", "OPTIONS"):
         active_tab = "ALL"
         st.session_state["portfolio_active_tab"] = "ALL"
 
@@ -1061,7 +1252,7 @@ try:
         if unassigned_symbols
         else "📋 All Holdings"
     )
-    nt1, nt2, nt3, nt4 = st.columns(4)
+    nt1, nt2, nt3, nt4, nt5 = st.columns([1.35, 1.0, 1.15, 1.25, 1.0])
     with nt1:
         if st.button(
             all_tab_label,
@@ -1090,6 +1281,15 @@ try:
             st.session_state["portfolio_active_tab"] = "MOMENTUM"
             st.rerun()
     with nt4:
+        if st.button(
+            f"🔒 Do Not Trade ({len(do_not_trade_symbols)})",
+            type="primary" if active_tab == "DO_NOT_TRADE" else "secondary",
+            use_container_width=True,
+            key="port_nav_dnt",
+        ):
+            st.session_state["portfolio_active_tab"] = "DO_NOT_TRADE"
+            st.rerun()
+    with nt5:
         if st.button(
             f"📜 Options ({len(option_rows)})",
             type="primary" if active_tab == "OPTIONS" else "secondary",
@@ -1122,10 +1322,12 @@ try:
             else "Not uploaded"
         )
 
+        fresh_fund_cnt = len(assigned_symbols) - len(missing_fund_symbols)
         st.info(
             f"Live Equity Prices Verified: **{verified_equities} / {len(equity_symbols)}** | "
             f"Fresh Quant Ratings: **{fresh_quant_equities} / {len(equity_symbols)}** "
             f"(Latest Ratings Upload: **{ratings_ts_label}**) | "
+            f"Fresh WS/Sector Cache: **{fresh_fund_cnt} / {len(assigned_symbols)}** | "
             f"Holdings Snapshot As Of: **{snapshot_label}**"
         )
 
@@ -1145,15 +1347,18 @@ try:
         if unassigned_symbols:
             st.markdown(f"### 📥 Assign New Holdings ({len(unassigned_symbols)} Unassigned)")
             st.caption(
-                "Pick **Core** (long leash) or **Momentum** (shorter leash) — and optionally set an initial conviction "
+                "Pick **Core** (long leash), **Momentum** (conviction-scaled leash), or **Do Not Trade** "
+                "(wheel strategy / untouchable holds) — and optionally set an initial conviction "
                 "(defaults to **— Not Rated**) — then click **Save Selected Assignments**."
             )
 
             label_to_bucket = {
                 "🏛️ Core": BUCKET_CORE,
                 "🚀 Momentum": BUCKET_MOMENTUM,
+                "🔒 Do Not Trade": BUCKET_DO_NOT_TRADE,
             }
-            conv_options_inbox: List[Optional[int]] = [None, 1, 2, 3, 4, 5]
+            # Use integer sentinel 0 for 'Not Rated' (st.select_slider treats value=None as midpoint!)
+            conv_options_inbox: List[int] = [0, 1, 2, 3, 4, 5]
             pending_selections: Dict[str, str] = {}
             pending_convictions: Dict[str, Optional[int]] = {}
 
@@ -1165,10 +1370,10 @@ try:
                     pos = agg_equities[sym]
                     company_name = pos.get("description") or "Equity"
                     existing_conv = user_convictions.get(sym)
-                    init_conv = (
-                        existing_conv.score
+                    init_conv_int = (
+                        int(existing_conv.score)
                         if (existing_conv and existing_conv.is_available and existing_conv.score in CONVICTION_LABELS)
-                        else None
+                        else 0
                     )
                     with col:
                         with st.container(border=True):
@@ -1185,19 +1390,20 @@ try:
                             )
                             picked = st.segmented_control(
                                 f"Bucket for {sym}",
-                                options=["🏛️ Core", "🚀 Momentum"],
+                                options=["🏛️ Core", "🚀 Momentum", "🔒 Do Not Trade"],
                                 selection_mode="single",
                                 default=None,
                                 label_visibility="collapsed",
                                 key=f"inbox_pick_{sym}",
                             )
-                            picked_conv = st.select_slider(
+                            picked_conv_raw = st.select_slider(
                                 f"Conviction ({sym})",
                                 options=conv_options_inbox,
-                                value=init_conv,
-                                format_func=lambda s: "—" if s is None else str(s),
-                                key=f"inbox_conv_{sym}",
+                                value=init_conv_int,
+                                format_func=lambda s: "—" if s == 0 else str(s),
+                                key=f"inbox_conv_v2_{sym}",
                             )
+                            picked_conv: Optional[int] = None if picked_conv_raw == 0 else int(picked_conv_raw)
                             conv_txt = "— Not Rated" if picked_conv is None else CONVICTION_LABELS[picked_conv]
                             st.caption(f"Conviction: **{conv_txt}**")
                             if picked in label_to_bucket:
@@ -1216,10 +1422,10 @@ try:
                     strategy_service.bulk_set_user_convictions(current_user_id, pending_convictions)
                 for sym_saved in pending_selections:
                     st.session_state.pop(f"inbox_pick_{sym_saved}", None)
-                    st.session_state.pop(f"inbox_conv_{sym_saved}", None)
+                    st.session_state.pop(f"inbox_conv_v2_{sym_saved}", None)
                 conv_note = f" and saved **{len(pending_convictions)}** conviction(s)" if pending_convictions else ""
                 st.session_state["portfolio_flash_msg"] = (
-                    f"✅ Assigned **{cnt}** symbol(s) to Core / Momentum{conv_note}."
+                    f"✅ Assigned **{cnt}** symbol(s) to Core / Momentum / Do Not Trade{conv_note}."
                 )
                 st.rerun()
 
@@ -1295,19 +1501,21 @@ try:
         # Bulk Bucket & Conviction Manager (Card-Based with Visual Conviction Slider!)
         manageable_symbols = sorted(s for s in equity_symbols if s not in DEDICATED_MANAGER_SYMBOLS)
         if manageable_symbols:
-            conv_slider_options: List[Optional[int]] = [None, 1, 2, 3, 4, 5]
+            conv_slider_options: List[int] = [0, 1, 2, 3, 4, 5]
             bucket_pill_to_val = {
                 "🏛️ Core": BUCKET_CORE,
                 "🚀 Momentum": BUCKET_MOMENTUM,
+                "🔒 Do Not Trade": BUCKET_DO_NOT_TRADE,
             }
             bucket_val_to_pill = {
                 BUCKET_CORE: "🏛️ Core",
                 BUCKET_MOMENTUM: "🚀 Momentum",
+                BUCKET_DO_NOT_TRADE: "🔒 Do Not Trade",
             }
 
             with st.expander("⚙️ Bulk Manage Buckets & Convictions (Cards)"):
                 st.caption(
-                    "Adjust **Core / Momentum** buckets and slide **Conviction** (`—` = Not Rated, `1` = Bearish/Exit … `5` = Max Conviction) "
+                    "Adjust **Core / Momentum / Do Not Trade** buckets and slide **Conviction** (`—` = Not Rated, `1` = Bearish/Exit … `5` = Max Conviction) "
                     "on any cards below, then click **💾 Save Changes**."
                 )
                 pending_bucket_edits: Dict[str, str] = {}
@@ -1327,6 +1535,7 @@ try:
                             if (c_obj and c_obj.is_available and c_obj.score in CONVICTION_LABELS)
                             else None
                         )
+                        cur_conv_int = int(cur_conv) if cur_conv is not None else 0
                         with col:
                             with st.container(border=True):
                                 st.markdown(
@@ -1342,7 +1551,7 @@ try:
                                 )
                                 picked_pill = st.segmented_control(
                                     f"Bucket for {sym}",
-                                    options=["🏛️ Core", "🚀 Momentum"],
+                                    options=["🏛️ Core", "🚀 Momentum", "🔒 Do Not Trade"],
                                     selection_mode="single",
                                     default=bucket_val_to_pill.get(cur_bucket),
                                     label_visibility="collapsed",
@@ -1352,13 +1561,14 @@ try:
                                 if new_bucket != cur_bucket:
                                     pending_bucket_edits[sym] = new_bucket
 
-                                picked_c = st.select_slider(
+                                picked_c_raw = st.select_slider(
                                     f"Conviction ({sym})",
                                     options=conv_slider_options,
-                                    value=cur_conv,
-                                    format_func=lambda s: "—" if s is None else str(s),
-                                    key=f"bulk_conv_{sym}",
+                                    value=cur_conv_int,
+                                    format_func=lambda s: "—" if s == 0 else str(s),
+                                    key=f"bulk_conv_v2_{sym}",
                                 )
+                                picked_c: Optional[int] = None if picked_c_raw == 0 else int(picked_c_raw)
                                 c_caption = "— Not Rated" if picked_c is None else CONVICTION_LABELS[picked_c]
                                 st.caption(f"Conviction: **{c_caption}**")
                                 if picked_c != cur_conv:
@@ -1382,7 +1592,7 @@ try:
                         msg_parts.append(f"**{c_cnt}** conviction(s)")
                     for sym_done in set(pending_bucket_edits.keys()) | set(pending_conv_edits.keys()):
                         st.session_state.pop(f"bulk_bucket_{sym_done}", None)
-                        st.session_state.pop(f"bulk_conv_{sym_done}", None)
+                        st.session_state.pop(f"bulk_conv_v2_{sym_done}", None)
                     st.session_state["portfolio_flash_msg"] = f"✅ Updated {' and '.join(msg_parts)}."
                     st.rerun()
 
@@ -1412,6 +1622,7 @@ try:
                 quote = live_quotes.get(sym)
                 live_p = quote.price if (quote is not None and quote.is_available) else None
                 q_res = quant_ratings.get(sym)
+                f_snap = cached_fundamentals.get(sym)
                 tech = all_technicals.get(sym)
                 conv = user_convictions.get(sym)
 
@@ -1422,6 +1633,7 @@ try:
                     quant_rating_result=q_res,
                     market_regime=market_regime,
                     conviction=conv,
+                    fundamentals=f_snap,
                 )
                 pass2 = evaluate_pass2_technicals(
                     symbol=sym,
@@ -1438,6 +1650,8 @@ try:
                     thesis_status=t_status,
                     thesis_guardrail_price=t_guardrail,
                     thesis_decided_at=t_decided_at,
+                    pass1=pass1,
+                    fundamentals=f_snap,
                 )
                 acct_plans = [
                     evaluate_pass3_account_execution(
@@ -1453,6 +1667,7 @@ try:
                         thesis_status=t_status,
                         thesis_guardrail_price=t_guardrail,
                         thesis_decided_at=t_decided_at,
+                        fundamentals=f_snap,
                     )
                     for ap_in in pos.get("account_positions", [])
                 ]
@@ -1476,6 +1691,7 @@ try:
                         "pos": pos,
                         "quote": quote,
                         "quant": q_res,
+                        "fund": f_snap,
                         "tech": tech,
                         "eval": evaluation,
                         "pass1": pass1,
@@ -1518,6 +1734,7 @@ try:
                     key="core_filter_all_active",
                 ):
                     st.session_state["core_active_view"] = "ALL_ACTIVE"
+                    st.session_state.pop("core_just_decided_symbol", None)
                     st.rerun()
             with p1:
                 if st.button(
@@ -1527,6 +1744,7 @@ try:
                     key="core_filter_urgent",
                 ):
                     st.session_state["core_active_view"] = PRIORITY_URGENT
+                    st.session_state.pop("core_just_decided_symbol", None)
                     st.rerun()
             with p2:
                 if st.button(
@@ -1536,6 +1754,7 @@ try:
                     key="core_filter_opp",
                 ):
                     st.session_state["core_active_view"] = PRIORITY_OPPORTUNITY
+                    st.session_state.pop("core_just_decided_symbol", None)
                     st.rerun()
             with p3:
                 if st.button(
@@ -1545,6 +1764,7 @@ try:
                     key="core_filter_ok",
                 ):
                     st.session_state["core_active_view"] = PRIORITY_ON_TRACK
+                    st.session_state.pop("core_just_decided_symbol", None)
                     st.rerun()
             with p4:
                 if st.button(
@@ -1554,6 +1774,7 @@ try:
                     key="core_filter_reviewed",
                 ):
                     st.session_state["core_active_view"] = "REVIEWED"
+                    st.session_state.pop("core_just_decided_symbol", None)
                     st.rerun()
 
             if reviewed_cnt > 0:
@@ -1562,7 +1783,102 @@ try:
                     if st.button("↩️ Reset Reviewed", use_container_width=True, key="core_reset_all_acks"):
                         strategy_service.clear_all_bucket_acknowledgements(current_user_id, BUCKET_CORE)
                         st.session_state["core_active_view"] = "ALL_ACTIVE"
+                        st.session_state.pop("core_just_decided_symbol", None)
                         st.rerun()
+
+            # Spotlight card for a stock whose Thesis Decision was just updated so it NEVER vanishes!
+            just_decided_sym = st.session_state.get("core_just_decided_symbol")
+            spotlight_item = (
+                next((c for c in core_cards if c["symbol"] == just_decided_sym), None)
+                if just_decided_sym
+                else None
+            )
+            if spotlight_item is not None:
+                sp_sym = spotlight_item["symbol"]
+                sp_ev: CoreEvaluation = spotlight_item["eval"]
+                sp_ack: AckEvaluation = spotlight_item["ack"]
+                sp_q = spotlight_item["quant"]
+                sp_f = spotlight_item.get("fund")
+                sp_g = classify_security(
+                    symbol=sp_sym,
+                    name=(sp_q.name if sp_q and sp_q.name else spotlight_item["pos"].get("description")),
+                    asset_class=(sp_q.asset_class if sp_q else None),
+                    sector_industry=(sp_q.sector_industry if sp_q else None),
+                    market_cap=(sp_q.market_cap if sp_q else None),
+                    summary_flags=(sp_f.summary_risk_flags if sp_f and sp_f.is_available else None),
+                    override=guardrail_overrides.get(sp_sym),
+                )
+                with st.container(border=True):
+                    sp_h1, sp_h2 = st.columns([4.2, 1.0])
+                    with sp_h1:
+                        st.markdown(
+                            f"#### ✨ Updated Strategy for **{sp_sym}** — Pinned here so you can review your new plan"
+                        )
+                    with sp_h2:
+                        if st.button("✓ Done Viewing", key=f"core_spotlight_dismiss_{sp_sym}", use_container_width=True):
+                            st.session_state.pop("core_just_decided_symbol", None)
+                            st.rerun()
+
+                    _render_core_action_card(
+                        pos=spotlight_item["pos"],
+                        quote=spotlight_item["quote"],
+                        quant_res=sp_q,
+                        tech=spotlight_item["tech"],
+                        evaluation=sp_ev,
+                        ack_eval=sp_ack,
+                        pass1=spotlight_item["pass1"],
+                        pass2=spotlight_item["pass2"],
+                        acct_plans=spotlight_item["acct_plans"],
+                        guardrail=sp_g,
+                        fund_snap=sp_f,
+                    )
+                    sb1, sb2, sb3, sb4, sb5 = st.columns([1.8, 1.3, 0.95, 1.25, 1.2])
+                    with sb1:
+                        if st.button(
+                            f"✅ Mark Reviewed (Hide {DEFAULT_REVIEW_SNOOZE_DAYS}d)",
+                            type="primary",
+                            key=f"core_sp_review_{sp_sym}",
+                            use_container_width=True,
+                        ):
+                            strategy_service.mark_action_acknowledged(
+                                user_id=current_user_id,
+                                symbol=sp_sym,
+                                bucket=BUCKET_CORE,
+                                action_type="REVIEWED",
+                                rule_name=spotlight_item["rule_name"],
+                                recommended_price=spotlight_item["trigger_price"],
+                                details=sp_ev.status_badge,
+                                snooze_days=DEFAULT_REVIEW_SNOOZE_DAYS,
+                            )
+                            st.session_state.pop("core_just_decided_symbol", None)
+                            st.rerun()
+                    with sb2:
+                        if st.button(
+                            "↩️ Change Decision",
+                            key=f"core_sp_reset_{sp_sym}",
+                            use_container_width=True,
+                        ):
+                            strategy_service.clear_user_thesis_decision(current_user_id, sp_sym)
+                            st.session_state.pop("core_just_decided_symbol", None)
+                            st.session_state["portfolio_flash_msg"] = f"Cleared Thesis Decision for **{sp_sym}**."
+                            st.rerun()
+                    with sb3:
+                        if st.button("🔎 Details", key=f"core_sp_detail_{sp_sym}", use_container_width=True):
+                            st.session_state["selected_detail_symbol"] = sp_sym
+                            st.query_params["symbol"] = sp_sym
+                            st.switch_page("pages/6_Stock_Detail.py")
+                    with sb4:
+                        if st.button("🚀 Momentum", key=f"core_sp_to_mom_{sp_sym}", use_container_width=True):
+                            strategy_service.set_user_category(current_user_id, sp_sym, BUCKET_MOMENTUM)
+                            st.session_state.pop("core_just_decided_symbol", None)
+                            st.session_state["portfolio_flash_msg"] = f"Moved **{sp_sym}** from Core → Momentum."
+                            st.rerun()
+                    with sb5:
+                        if st.button("🔒 Do Not Trade", key=f"core_sp_to_dnt_{sp_sym}", use_container_width=True):
+                            strategy_service.set_user_category(current_user_id, sp_sym, BUCKET_DO_NOT_TRADE)
+                            st.session_state.pop("core_just_decided_symbol", None)
+                            st.session_state["portfolio_flash_msg"] = f"Moved **{sp_sym}** from Core → Do Not Trade."
+                            st.rerun()
 
             if active_core_view == "REVIEWED":
                 visible_core = reviewed_core_cards
@@ -1571,7 +1887,11 @@ try:
             else:
                 visible_core = [c for c in active_core_cards if c["priority"] == active_core_view]
 
-            if not visible_core:
+            # Avoid rendering the spotlighted card twice while it's pinned at the top
+            if spotlight_item is not None:
+                visible_core = [c for c in visible_core if c["symbol"] != spotlight_item["symbol"]]
+
+            if not visible_core and spotlight_item is None:
                 if active_core_view == "ALL_ACTIVE" and reviewed_cnt > 0:
                     st.success(
                         f"🎉 All **{len(core_symbols)}** Core holding(s) have been reviewed! "
@@ -1579,7 +1899,7 @@ try:
                     )
                 else:
                     st.info("No Core holdings in this status group right now.")
-            else:
+            elif visible_core:
                 core_sections = [
                     (PRIORITY_URGENT, "🔍 Needs Review"),
                     (PRIORITY_OPPORTUNITY, "🟢 Buy Zone & Optional Trim Opportunities"),
@@ -1596,12 +1916,14 @@ try:
                         ack: AckEvaluation = item["ack"]
 
                         q_r = item["quant"]
+                        f_s = item.get("fund")
                         g_res = classify_security(
                             symbol=sym,
                             name=(q_r.name if q_r and q_r.name else item["pos"].get("description")),
                             asset_class=(q_r.asset_class if q_r else None),
                             sector_industry=(q_r.sector_industry if q_r else None),
                             market_cap=(q_r.market_cap if q_r else None),
+                            summary_flags=(f_s.summary_risk_flags if f_s and f_s.is_available else None),
                             override=guardrail_overrides.get(sym),
                         )
                         _render_core_action_card(
@@ -1615,12 +1937,17 @@ try:
                             pass2=item["pass2"],
                             acct_plans=item["acct_plans"],
                             guardrail=g_res,
+                            fund_snap=f_s,
                         )
 
-                        # Explicit Core Thesis Decision controls when Thesis Review is triggered or active
-                        if ev.rule_name == "CORE_THESIS_REVIEW" or (
-                            ev.has_review_trigger
-                            and not (ev.thesis_decision and ev.thesis_decision.is_active)
+                        # Explicit Core Thesis Decision controls whenever Thesis Review is shown on the card
+                        if (
+                            item["rule_name"] == "CORE_THESIS_REVIEW"
+                            or ev.rule_name == "CORE_THESIS_REVIEW"
+                            or (
+                                ev.has_review_trigger
+                                and not (ev.thesis_decision and ev.thesis_decision.is_active)
+                            )
                         ):
                             guardrail_val = ev.zones.review_floor
                             guardrail_lbl = (
@@ -1628,7 +1955,7 @@ try:
                                 if guardrail_val is not None
                                 else ""
                             )
-                            td1, td2, td3, td4 = st.columns([2.2, 1.8, 1.1, 1.3])
+                            td1, td2, td3, td4, td5 = st.columns([2.0, 1.6, 0.9, 1.15, 1.15])
                             with td1:
                                 if st.button(
                                     f"🛡️ Thesis Intact{guardrail_lbl}",
@@ -1642,6 +1969,7 @@ try:
                                         thesis_status=THESIS_INTACT,
                                         guardrail_price=guardrail_val,
                                     )
+                                    st.session_state["core_just_decided_symbol"] = sym
                                     st.session_state["portfolio_flash_msg"] = (
                                         f"🛡️ Confirmed **Thesis Intact** for **{sym}**"
                                         + (f" with automatic guardrail at **{_fmt_currency(guardrail_val)}**." if guardrail_val else ".")
@@ -1649,7 +1977,7 @@ try:
                                     st.rerun()
                             with td2:
                                 if st.button(
-                                    "✂️ Thesis Weakened (Exit Plan)",
+                                    "✂️ Thesis Weakened (Exit)",
                                     key=f"core_thesis_exit_{sym}",
                                     use_container_width=True,
                                 ):
@@ -1658,6 +1986,7 @@ try:
                                         symbol=sym,
                                         thesis_status=THESIS_EXIT_PLAN,
                                     )
+                                    st.session_state["core_just_decided_symbol"] = sym
                                     st.session_state["portfolio_flash_msg"] = (
                                         f"✂️ Activated **Exit / Trim Plan** for **{sym}**."
                                     )
@@ -1673,7 +2002,7 @@ try:
                                     st.switch_page("pages/6_Stock_Detail.py")
                             with td4:
                                 if st.button(
-                                    "🚀 Move to Momentum",
+                                    "🚀 Momentum",
                                     key=f"core_to_mom_{sym}",
                                     use_container_width=True,
                                 ):
@@ -1682,11 +2011,22 @@ try:
                                         f"Moved **{sym}** from Core → Momentum."
                                     )
                                     st.rerun()
+                            with td5:
+                                if st.button(
+                                    "🔒 Do Not Trade",
+                                    key=f"core_to_dnt_{sym}",
+                                    use_container_width=True,
+                                ):
+                                    strategy_service.set_user_category(current_user_id, sym, BUCKET_DO_NOT_TRADE)
+                                    st.session_state["portfolio_flash_msg"] = (
+                                        f"Moved **{sym}** from Core → Do Not Trade."
+                                    )
+                                    st.rerun()
                         else:
                             has_active_decision = bool(
                                 ev.thesis_decision and ev.thesis_decision.is_active
                             )
-                            c_btn1, c_btn2, c_btn3, c_btn4 = st.columns([1.8, 1.4, 1.1, 1.4])
+                            c_btn1, c_btn2, c_btn3, c_btn4, c_btn5 = st.columns([1.7, 1.25, 0.9, 1.15, 1.15])
                             with c_btn1:
                                 if ack.status == ACK_ACTIVE:
                                     if st.button(
@@ -1738,13 +2078,24 @@ try:
                                     st.switch_page("pages/6_Stock_Detail.py")
                             with c_btn4:
                                 if st.button(
-                                    "🚀 Move to Momentum",
+                                    "🚀 Momentum",
                                     key=f"core_to_mom_{sym}",
                                     use_container_width=True,
                                 ):
                                     strategy_service.set_user_category(current_user_id, sym, BUCKET_MOMENTUM)
                                     st.session_state["portfolio_flash_msg"] = (
                                         f"Moved **{sym}** from Core → Momentum."
+                                    )
+                                    st.rerun()
+                            with c_btn5:
+                                if st.button(
+                                    "🔒 Do Not Trade",
+                                    key=f"core_to_dnt_{sym}",
+                                    use_container_width=True,
+                                ):
+                                    strategy_service.set_user_category(current_user_id, sym, BUCKET_DO_NOT_TRADE)
+                                    st.session_state["portfolio_flash_msg"] = (
+                                        f"Moved **{sym}** from Core → Do Not Trade."
                                     )
                                     st.rerun()
                         st.markdown("")
@@ -1775,8 +2126,19 @@ try:
                 quote = live_quotes.get(sym)
                 live_p = quote.price if (quote is not None and quote.is_available) else None
                 q_res = quant_ratings.get(sym)
+                f_snap = cached_fundamentals.get(sym)
                 tech = all_technicals.get(sym)
                 conv = user_convictions.get(sym)
+                g_res = classify_security(
+                    symbol=sym,
+                    name=(q_res.name if q_res and q_res.name else pos.get("description")),
+                    asset_class=(q_res.asset_class if q_res else None),
+                    sector_industry=(q_res.sector_industry if q_res else None),
+                    market_cap=(q_res.market_cap if q_res else None),
+                    summary_flags=(f_snap.summary_risk_flags if f_snap and f_snap.is_available else None),
+                    override=guardrail_overrides.get(sym),
+                )
+                is_lev = FLAG_LEVERAGED_ETF in g_res.flags
 
                 pass1 = evaluate_pass1_quality(
                     symbol=sym,
@@ -1785,6 +2147,7 @@ try:
                     quant_rating_result=q_res,
                     market_regime=market_regime,
                     conviction=conv,
+                    fundamentals=f_snap,
                 )
                 pass2 = evaluate_pass2_technicals(
                     symbol=sym,
@@ -1798,6 +2161,9 @@ try:
                     avg_cost=pos.get("avg_cost"),
                     technicals=tech,
                     quant_rating_result=q_res,
+                    is_leveraged=is_lev,
+                    conviction=conv,
+                    pass1=pass1,
                 )
                 acct_plans = [
                     evaluate_pass3_account_execution(
@@ -1810,6 +2176,8 @@ try:
                         pass2=pass2,
                         quant_rating_result=q_res,
                         market_regime=market_regime,
+                        is_leveraged=is_lev,
+                        fundamentals=f_snap,
                     )
                     for ap_in in pos.get("account_positions", [])
                 ]
@@ -1843,6 +2211,7 @@ try:
                         "pos": pos,
                         "quote": quote,
                         "quant": q_res,
+                        "fund": f_snap,
                         "tech": tech,
                         "eval": evaluation,
                         "pass1": pass1,
@@ -1966,12 +2335,14 @@ try:
                         acct_acks: Dict[int, AckEvaluation] = item["acct_acks"]
 
                         q_r = item["quant"]
+                        f_s = item.get("fund")
                         g_res = classify_security(
                             symbol=sym,
                             name=(q_r.name if q_r and q_r.name else item["pos"].get("description")),
                             asset_class=(q_r.asset_class if q_r else None),
                             sector_industry=(q_r.sector_industry if q_r else None),
                             market_cap=(q_r.market_cap if q_r else None),
+                            summary_flags=(f_s.summary_risk_flags if f_s and f_s.is_available else None),
                             override=guardrail_overrides.get(sym),
                         )
                         _render_momentum_action_card(
@@ -1986,6 +2357,7 @@ try:
                             acct_acks=acct_acks,
                             card_priority=item["priority"],
                             guardrail=g_res,
+                            fund_snap=f_s,
                         )
 
                         # Per-Account Execution Rows when held in 2+ accounts
@@ -2055,7 +2427,7 @@ try:
                                             )
                                             st.rerun()
 
-                            m_btn2, m_btn3, _m_sp = st.columns([1.3, 1.5, 3.2])
+                            m_btn2, m_btn3, m_btn4, _m_sp = st.columns([1.0, 1.25, 1.3, 2.45])
                             with m_btn2:
                                 if st.button(
                                     "🔎 Details",
@@ -2067,13 +2439,24 @@ try:
                                     st.switch_page("pages/6_Stock_Detail.py")
                             with m_btn3:
                                 if st.button(
-                                    "🏛️ Move to Core",
+                                    "🏛️ Core",
                                     key=f"mom_to_core_{sym}",
                                     use_container_width=True,
                                 ):
                                     strategy_service.set_user_category(current_user_id, sym, BUCKET_CORE)
                                     st.session_state["portfolio_flash_msg"] = (
                                         f"Moved **{sym}** from Momentum → Core."
+                                    )
+                                    st.rerun()
+                            with m_btn4:
+                                if st.button(
+                                    "🔒 Do Not Trade",
+                                    key=f"mom_to_dnt_{sym}",
+                                    use_container_width=True,
+                                ):
+                                    strategy_service.set_user_category(current_user_id, sym, BUCKET_DO_NOT_TRADE)
+                                    st.session_state["portfolio_flash_msg"] = (
+                                        f"Moved **{sym}** from Momentum → Do Not Trade."
                                     )
                                     st.rerun()
                         else:
@@ -2086,7 +2469,7 @@ try:
                                 else AckEvaluation(status="UNREVIEWED")
                             )
                             was_placed = single_ack.status == ACK_ACTIVE
-                            m_btn1, m_btn2, m_btn3, m_meta = st.columns([2.2, 1.1, 1.4, 1.3])
+                            m_btn1, m_btn2, m_btn3, m_btn4, m_meta = st.columns([2.0, 0.9, 1.1, 1.25, 1.15])
                             with m_btn1:
                                 if was_placed:
                                     if st.button(
@@ -2135,7 +2518,7 @@ try:
                                     st.switch_page("pages/6_Stock_Detail.py")
                             with m_btn3:
                                 if st.button(
-                                    "🏛️ Move to Core",
+                                    "🏛️ Core",
                                     key=f"mom_to_core_{sym}",
                                     use_container_width=True,
                                 ):
@@ -2144,13 +2527,127 @@ try:
                                         f"Moved **{sym}** from Momentum → Core."
                                     )
                                     st.rerun()
+                            with m_btn4:
+                                if st.button(
+                                    "🔒 Do Not Trade",
+                                    key=f"mom_to_dnt_{sym}",
+                                    use_container_width=True,
+                                ):
+                                    strategy_service.set_user_category(current_user_id, sym, BUCKET_DO_NOT_TRADE)
+                                    st.session_state["portfolio_flash_msg"] = (
+                                        f"Moved **{sym}** from Momentum → Do Not Trade."
+                                    )
+                                    st.rerun()
                             with m_meta:
                                 if was_placed:
                                     st.caption(f"✅ Placed: {single_ack.acknowledged_at_et_str}")
                         st.markdown("")
 
     # ==========================================================
-    # Tab 4: Dedicated Options Holdings
+    # Tab 4: Do Not Trade (Quiet Wheel / Untouchable Holdings)
+    # ==========================================================
+    elif active_tab == "DO_NOT_TRADE":
+        st.subheader("🔒 Do Not Trade — Wheel Strategy & Long-Term Untouchable Holds")
+        st.caption(
+            "Positions held intentionally outside active trading rules (e.g., Wheel Strategy / covered calls, "
+            "or 5–10 year high-risk/high-reward holds). Zero stops, zero trade triggers, and excluded from the Action Center."
+        )
+        if not do_not_trade_symbols:
+            st.info(
+                "No holdings are assigned to **🔒 Do Not Trade** yet. Assign tickers from the **📋 All Holdings** tab "
+                "(Inbox or **⚙️ Bulk Manage Buckets & Convictions**) or from any **🔎 Stock Detail** page."
+            )
+        else:
+            for sym in sorted(do_not_trade_symbols):
+                pos = agg_equities[sym]
+                quote = live_quotes.get(sym)
+                q_res = quant_ratings.get(sym)
+                qty = pos["total_quantity"]
+                avg_cost = pos.get("avg_cost")
+                total_basis = pos["total_basis"] if pos.get("has_basis") else None
+                accounts_list = pos.get("accounts") or []
+                accounts_str = (
+                    f"Account: {accounts_list[0]}"
+                    if len(accounts_list) == 1
+                    else f"Accounts ({len(accounts_list)}): {', '.join(accounts_list)}"
+                )
+                price_str = format_price_cell(quote)
+                ts_str = format_fetched_cell(quote)
+                mv_str = format_market_value_cell(qty, quote)
+                pl_str = _compute_pl_display(qty, total_basis, quote)
+                quant_cls, quant_badge_text = classify_quant_rating(q_res)
+                g_res = classify_security(
+                    symbol=sym,
+                    name=(q_res.name if q_res and q_res.name else pos.get("description")),
+                    asset_class=(q_res.asset_class if q_res else None),
+                    sector_industry=(q_res.sector_industry if q_res else None),
+                    market_cap=(q_res.market_cap if q_res else None),
+                    override=guardrail_overrides.get(sym),
+                )
+                g_html = _build_guardrail_badges_html(g_res)
+                note_txt = user_notes_map.get(sym, "")
+                note_html = (
+                    f'<div class="action-plan-box"><div class="action-plan-title">📝 Personal Note</div>'
+                    f"<div>{html.escape(note_txt)}</div></div>"
+                    if note_txt
+                    else ""
+                )
+                daily_html = ""
+                if quote is not None and quote.is_available and quote.daily_change_pct is not None:
+                    d_cls = "action-card-delta-pos" if quote.daily_change_pct >= 0 else "action-card-delta-neg"
+                    daily_html = f'<span class="{d_cls}">{quote.daily_change_pct:+.2f}% today</span>'
+
+                dnt_html = "".join(
+                    [
+                        '<div class="action-card">',
+                        '<div class="action-card-top">',
+                        '<div class="action-card-ident">',
+                        '<div class="action-card-title-row">',
+                        f'<span class="action-card-symbol">{html.escape(sym)}</span>',
+                        '<span class="action-badge dnt">🔒 Do Not Trade · No Triggers</span>',
+                        f'<span class="action-badge {quant_cls}">{html.escape(quant_badge_text)}</span>',
+                        g_html,
+                        "</div>",
+                        f'<div class="action-card-desc">{html.escape(pos.get("description") or "")}</div>',
+                        "</div>",
+                        '<div class="action-card-price-box">',
+                        f'<span class="action-card-price">{html.escape(price_str)}</span>',
+                        daily_html,
+                        f'<div class="action-card-ts">Fetched: {html.escape(ts_str)}</div>',
+                        "</div>",
+                        "</div>",
+                        '<div class="action-meta-strip">',
+                        f'<span class="action-meta-item">Total Shares: <strong>{html.escape(_fmt_qty(qty))}</strong></span>',
+                        f'<span class="action-meta-item">Wtd Avg Cost: <strong>{html.escape(_fmt_currency(avg_cost))}</strong></span>',
+                        f'<span class="action-meta-item">Mkt Value: <strong>{html.escape(mv_str)}</strong></span>',
+                        f'<span class="action-meta-item">Total P/L: <strong>{html.escape(pl_str)}</strong></span>',
+                        f'<span class="action-meta-item action-meta-muted">{html.escape(accounts_str)}</span>',
+                        "</div>",
+                        note_html,
+                        "</div>",
+                    ]
+                )
+                st.markdown(dnt_html, unsafe_allow_html=True)
+                d_b1, d_b2, d_b3, _d_sp = st.columns([1.2, 1.4, 1.5, 2.5])
+                with d_b1:
+                    if st.button("🔎 Details & Notes", key=f"dnt_detail_{sym}", use_container_width=True):
+                        st.session_state["selected_detail_symbol"] = sym
+                        st.query_params["symbol"] = sym
+                        st.switch_page("pages/6_Stock_Detail.py")
+                with d_b2:
+                    if st.button("🏛️ Move to Core", key=f"dnt_to_core_{sym}", use_container_width=True):
+                        strategy_service.set_user_category(current_user_id, sym, BUCKET_CORE)
+                        st.session_state["portfolio_flash_msg"] = f"Moved **{sym}** from Do Not Trade → Core."
+                        st.rerun()
+                with d_b3:
+                    if st.button("🚀 Move to Momentum", key=f"dnt_to_mom_{sym}", use_container_width=True):
+                        strategy_service.set_user_category(current_user_id, sym, BUCKET_MOMENTUM)
+                        st.session_state["portfolio_flash_msg"] = f"Moved **{sym}** from Do Not Trade → Momentum."
+                        st.rerun()
+                st.markdown("")
+
+    # ==========================================================
+    # Tab 5: Dedicated Options Holdings
     # ==========================================================
     elif active_tab == "OPTIONS":
         st.subheader("📜 Options Holdings")

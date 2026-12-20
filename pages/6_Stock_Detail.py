@@ -33,6 +33,7 @@ from models import BrokerageAccounts, PortfolioSnapshots
 from portfolio_strategy_service import (
     ASSIGNABLE_BUCKETS,
     BUCKET_CORE,
+    BUCKET_DO_NOT_TRADE,
     BUCKET_MOMENTUM,
     BUCKET_UNASSIGNED,
     CONVICTION_LABELS,
@@ -46,6 +47,7 @@ from portfolio_strategy_service import (
     compute_stock_technicals,
     evaluate_pass1_quality,
     evaluate_pass2_technicals,
+    resolve_sector_etf,
 )
 from quant_ratings_service import QUANT_RATING_MAX_AGE_DAYS, QuantRatingsService
 from security_guardrails import (
@@ -130,30 +132,78 @@ def _grade_pill_html(label: str, grade: Optional[str]) -> str:
 def _get_cached_market_regime(
     market_service: MarketDataService,
     force_refresh: bool,
+    sector_etfs: Optional[List[str]] = None,
 ) -> MarketRegimeSnapshot:
-    """Reuse daily SPY/IWM/^VIX Market Regime snapshot shared with Portfolio."""
+    """Reuse daily SPY/IWM/^VIX + SPDR Sector ETF Market Regime snapshot shared with Portfolio."""
     today_et = datetime.now(timezone.utc).astimezone(EASTERN_TZ).strftime("%Y-%m-%d")
+    requested_etfs = sorted({(e or "").strip().upper() for e in (sector_etfs or []) if e and str(e).strip()})
     cache_key = "market_regime_cache_v1"
     cached = st.session_state.get(cache_key)
-    if cached is not None and not force_refresh and cached.get("date") == today_et:
-        return cached["regime"]
 
+    if cached is not None and not force_refresh and cached.get("date") == today_et:
+        cached_etfs = set(cached.get("sector_etfs") or set())
+        missing_etfs = [e for e in requested_etfs if e not in cached_etfs]
+        if not missing_etfs:
+            return cached["regime"]
+        raw_dfs = dict(cached.get("raw_dfs") or {})
+        if raw_dfs:
+            extra_res = market_service.get_historical_data_batch(
+                missing_etfs,
+                period="3mo",
+                interval="1d",
+                broker_name=None,
+            )
+            for etf in missing_etfs:
+                r = extra_res.get(etf)
+                if r and r.is_available:
+                    raw_dfs[etf] = r.data
+            all_etfs = cached_etfs | set(missing_etfs)
+            sector_dfs = {e: raw_dfs[e] for e in all_etfs if e in raw_dfs}
+            regime = compute_market_regime(
+                spy_df=raw_dfs.get("SPY"),
+                iwm_df=raw_dfs.get("IWM"),
+                vix_df=raw_dfs.get("^VIX"),
+                fetched_at=cached.get("fetched_at"),
+                sector_dfs=sector_dfs,
+            )
+            st.session_state[cache_key] = {
+                "date": today_et,
+                "regime": regime,
+                "sector_etfs": all_etfs,
+                "raw_dfs": raw_dfs,
+                "fetched_at": cached.get("fetched_at"),
+            }
+            return regime
+
+    symbols_to_fetch = ["SPY", "IWM", "^VIX"] + [e for e in requested_etfs if e not in ("SPY", "IWM", "^VIX")]
     batch_res = market_service.get_historical_data_batch(
-        ["SPY", "IWM", "^VIX"],
+        symbols_to_fetch,
         period="2y",
         interval="1d",
         broker_name=None,
     )
+    raw_dfs = {
+        sym: res.data
+        for sym, res in batch_res.items()
+        if res is not None and res.is_available and res.data is not None
+    }
     spy_res = batch_res.get("SPY")
-    iwm_res = batch_res.get("IWM")
-    vix_res = batch_res.get("^VIX")
+    fetched_at = spy_res.fetched_at if spy_res else None
+    sector_dfs = {e: raw_dfs[e] for e in requested_etfs if e in raw_dfs}
     regime = compute_market_regime(
-        spy_df=spy_res.data if (spy_res and spy_res.is_available) else None,
-        iwm_df=iwm_res.data if (iwm_res and iwm_res.is_available) else None,
-        vix_df=vix_res.data if (vix_res and vix_res.is_available) else None,
-        fetched_at=spy_res.fetched_at if spy_res else None,
+        spy_df=raw_dfs.get("SPY"),
+        iwm_df=raw_dfs.get("IWM"),
+        vix_df=raw_dfs.get("^VIX"),
+        fetched_at=fetched_at,
+        sector_dfs=sector_dfs,
     )
-    st.session_state[cache_key] = {"date": today_et, "regime": regime}
+    st.session_state[cache_key] = {
+        "date": today_et,
+        "regime": regime,
+        "sector_etfs": set(requested_etfs),
+        "raw_dfs": raw_dfs,
+        "fetched_at": fetched_at,
+    }
     return regime
 
 
@@ -453,7 +503,16 @@ try:
     user_categories = strategy_service.get_user_categories(current_user_id)
     current_bucket = user_categories.get(symbol, BUCKET_UNASSIGNED)
     user_conviction = strategy_service.get_user_conviction(current_user_id, symbol)
-    market_regime = _get_cached_market_regime(market_service, force_refresh=force_refresh)
+
+    stock_sector_etf = resolve_sector_etf(
+        sector=fund_snap.sector if (fund_snap and fund_snap.is_available) else None,
+        sector_industry=eff_ind,
+    )
+    market_regime = _get_cached_market_regime(
+        market_service,
+        force_refresh=force_refresh,
+        sector_etfs=[stock_sector_etf] if stock_sector_etf else None,
+    )
 
     eval_bucket = BUCKET_MOMENTUM if current_bucket == BUCKET_MOMENTUM else BUCKET_CORE
     pass1 = evaluate_pass1_quality(
@@ -463,6 +522,7 @@ try:
         quant_rating_result=quant_res,
         market_regime=market_regime,
         conviction=user_conviction,
+        fundamentals=fund_snap,
     )
     pass2 = evaluate_pass2_technicals(
         symbol=symbol,
@@ -497,6 +557,10 @@ try:
             strategy_service.set_user_category(current_user_id, symbol, new_bucket)
             st.session_state["stock_detail_flash"] = f"Updated **{symbol}** bucket → **{new_bucket}**."
             st.rerun()
+        if current_bucket == BUCKET_DO_NOT_TRADE:
+            st.caption(
+                "🔒 **Do Not Trade** — excluded from Core/Momentum triggers and the Action Center queue."
+            )
 
     with hdr_right:
         q_cls, q_text = classify_quant_rating(quant_res)
@@ -729,9 +793,23 @@ try:
                 ),
                 unsafe_allow_html=True,
             )
+            comp_txt = f"{pass1.composite_score:.2f} / 5.0" if pass1.composite_score is not None else "—"
+            an_txt = f"{pass1.analyst_consensus_score:.2f} / 5.0" if pass1.analyst_consensus_score is not None else "—"
+            fac_txt = f"{pass1.factor_health_score:.2f} / 5.0" if pass1.factor_health_score is not None else "—"
+            st.write(
+                f"**Composite Quality Score:** `{comp_txt}` · "
+                f"**Analyst Consensus:** `{an_txt}` · "
+                f"**Factor Health:** `{fac_txt}`"
+            )
             rs20_txt = f"{pass1.rs_20d_pct:+.2f}%" if pass1.rs_20d_pct is not None else "—"
             rs60_txt = f"{pass1.rs_60d_pct:+.2f}%" if pass1.rs_60d_pct is not None else "—"
-            st.write(f"**Relative Strength vs. SPY (20d / 60d):** `{rs20_txt}` / `{rs60_txt}`")
+            if pass1.sector_etf and pass1.rs_sector_20d_pct is not None:
+                st.write(
+                    f"**Relative Strength (20d / 60d vs SPY):** `{rs20_txt}` / `{rs60_txt}` · "
+                    f"**vs {pass1.sector_etf}:** `{pass1.rs_sector_20d_pct:+.2f}%` ({pass1.rs_sector_label})"
+                )
+            else:
+                st.write(f"**Relative Strength vs. SPY (20d / 60d):** `{rs20_txt}` / `{rs60_txt}`")
             st.write(f"**My Conviction ({CONVICTION_MAX_AGE_DAYS}d expiry):** {pass1.conviction.label}")
             if pass1.reasons:
                 st.write(f"**Key Signals:** {'; '.join(pass1.reasons)}")
@@ -950,19 +1028,21 @@ try:
         else:
             st.caption("Current Conviction: **— Not Rated** (`NULL` in database — not factored into calculations).")
 
-        conv_options: List[Optional[int]] = [None, 1, 2, 3, 4, 5]
-        default_choice: Optional[int] = (
-            user_conviction.score
+        # Use integer sentinel 0 for 'Not Rated' because st.select_slider treats value=None as midpoint!
+        conv_options: List[int] = [0, 1, 2, 3, 4, 5]
+        default_choice: int = (
+            int(user_conviction.score)
             if user_conviction.is_available and user_conviction.score in CONVICTION_LABELS
-            else None
+            else 0
         )
-        picked_score = st.select_slider(
+        picked_raw = st.select_slider(
             f"Select Conviction Level for {symbol}",
             options=conv_options,
             value=default_choice,
-            format_func=lambda s: "— Not Rated" if s is None else CONVICTION_LABELS[s],
-            key=f"detail_conviction_slider_{symbol}",
+            format_func=lambda s: "— Not Rated" if s == 0 else CONVICTION_LABELS[s],
+            key=f"detail_conv_slider_v2_{symbol}",
         )
+        picked_score: Optional[int] = None if picked_raw == 0 else int(picked_raw)
     with conv_right:
         st.write("")
         st.write("")
