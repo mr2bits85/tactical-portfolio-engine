@@ -1154,6 +1154,81 @@ h1, h2, h3 {
     color: #78350f;
 }
 
+/* Home Dashboard Command-Center Cards */
+.dash-card {
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-top: 4px solid #3b82f6;
+    border-radius: 0.65rem;
+    padding: 0.9rem 1.0rem;
+    min-height: 146px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 0.35rem;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    margin-bottom: 0.5rem;
+}
+
+.dash-card.tone-urgent {
+    border-top-color: #dc2626;
+    background-color: #fffafa;
+}
+
+.dash-card.tone-good {
+    border-top-color: #16a34a;
+    background-color: #f9fefb;
+}
+
+.dash-card.tone-warn {
+    border-top-color: #d97706;
+    background-color: #fffdf7;
+}
+
+.dash-card.tone-info {
+    border-top-color: #2563eb;
+}
+
+.dash-card-label {
+    font-size: 0.76rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #64748b;
+}
+
+.dash-card-value {
+    font-size: 1.55rem;
+    font-weight: 800;
+    color: #0f172a;
+    line-height: 1.15;
+    font-variant-numeric: tabular-nums;
+}
+
+.dash-card-sub {
+    font-size: 0.82rem;
+    color: #475569;
+    line-height: 1.35;
+}
+
+.dash-top-opp-row {
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-left: 4px solid #16a34a;
+    border-radius: 0.5rem;
+    padding: 0.55rem 0.8rem;
+    margin-bottom: 0.45rem;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.65rem;
+    flex-wrap: wrap;
+}
+
+.dash-top-opp-row.near {
+    border-left-color: #d97706;
+}
+
 @media (max-width: 900px) {
     .regime-strip,
     .zone-strip,
