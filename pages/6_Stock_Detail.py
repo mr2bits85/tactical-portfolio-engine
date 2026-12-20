@@ -621,6 +621,30 @@ try:
                 "🔒 **Do Not Trade** — excluded from Core/Momentum triggers and the Action Center queue."
             )
 
+        is_watched = strategy_service.is_in_watchlist(current_user_id, symbol)
+        if is_watched:
+            if st.button(
+                "★ On Watchlist (Remove)",
+                key=f"detail_wl_remove_{symbol}",
+                use_container_width=True,
+                help="Remove this ticker from your Deploy Capital Watchlist.",
+            ):
+                strategy_service.remove_from_watchlist(current_user_id, symbol)
+                st.session_state["stock_detail_flash"] = f"Removed **{symbol}** from your Watchlist."
+                st.rerun()
+        else:
+            if st.button(
+                "⭐ Add to Watchlist",
+                key=f"detail_wl_add_{symbol}",
+                use_container_width=True,
+                help="Track this ticker in Deploy Capital for Buy-Zone & Quality + Price rankings.",
+            ):
+                strategy_service.add_to_watchlist(current_user_id, symbol)
+                st.session_state["stock_detail_flash"] = (
+                    f"⭐ Added **{symbol}** to your Watchlist — view its Buy-Zone rank on **💰 Deploy Capital**."
+                )
+                st.rerun()
+
     with hdr_right:
         q_cls, q_text = classify_quant_rating(quant_res)
         st.markdown(

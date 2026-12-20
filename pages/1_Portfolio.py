@@ -626,6 +626,7 @@ def _render_core_action_card(
     adx_str = f"{tech.adx_14:.1f}" if (tech and tech.is_available and tech.adx_14 is not None) else "—"
 
     zones = evaluation.zones
+    prox = getattr(evaluation, "alert_proximity", None)
     active_guardrail = (
         evaluation.trigger_price
         if evaluation.rule_name in ("CORE_THESIS_CONFIRMED", "CORE_THESIS_HOLD_ONLY", "CORE_THESIS_EXIT_PLAN")
@@ -633,15 +634,25 @@ def _render_core_action_card(
         else zones.review_floor
     )
     floor_val = _fmt_currency(active_guardrail) if active_guardrail is not None else "—"
+    floor_box_cls = "zone-box zone-floor"
     if evaluation.rule_name == "CORE_THESIS_CONFIRMED":
-        floor_box_label = "Active Guardrail Floor"
-        floor_sub = f"Confirmed ({zones.review_floor_label})"
+        floor_box_label = "🔔 Set Fidelity Alert (Guardrail)"
+        c_txt = f"{prox.cushion_pct:.1f}% below live · " if (prox and prox.cushion_pct is not None) else ""
+        floor_sub = f"{c_txt}Confirmed ({zones.review_floor_label})"
     elif evaluation.rule_name == "CORE_THESIS_HOLD_ONLY":
-        floor_box_label = "Hold Guardrail Floor"
-        floor_sub = f"Hold & Watch ({zones.review_floor_label})"
+        floor_box_label = "🔔 Set Fidelity Alert (Hold Floor)"
+        c_txt = f"{prox.cushion_pct:.1f}% below live · " if (prox and prox.cushion_pct is not None) else ""
+        floor_sub = f"{c_txt}Hold & Watch ({zones.review_floor_label})"
     elif evaluation.rule_name == "CORE_THESIS_EXIT_PLAN":
         floor_box_label = "Exit Protective Stop"
         floor_sub = "Tighter Exit Guardrail"
+    elif prox is not None and prox.alert_needed and prox.cushion_pct is not None:
+        floor_box_label = "🔔 Set Fidelity Alert (Near Floor)"
+        floor_sub = f"{prox.cushion_pct:.1f}% below live · {zones.review_floor_label}"
+    elif prox is not None and not prox.alert_needed and prox.cushion_pct is not None:
+        floor_box_cls = "zone-box zone-floor-awareness"
+        floor_box_label = "Reference Floor (Awareness)"
+        floor_sub = f"{prox.cushion_pct:.1f}% cushion · no alert needed"
     else:
         floor_box_label = "Guardrail Floor"
         floor_sub = zones.review_floor_label
@@ -651,7 +662,12 @@ def _render_core_action_card(
     else:
         buy_val = "—"
 
-    buy_box_label = "⬇️ Pullback Add" if zones.confirm_add_price is not None else "Buy Zone (2 Tranches)"
+    if evaluation.rule_name == "CORE_IN_BUY_ZONE":
+        buy_box_label = "🟢 Buy Zone (Active Entry)"
+    elif zones.confirm_add_price is not None:
+        buy_box_label = "⬇️ Pullback Add (Ref.)"
+    else:
+        buy_box_label = "Buy Zone (Ref. · 2 Tranches)"
 
     fourth_box_cls = "zone-box"
     if evaluation.rule_name == "CORE_THESIS_EXIT_PLAN" and pass2.bounce_target_price is not None:
@@ -786,7 +802,7 @@ def _render_core_action_card(
             f'<span class="zone-box-value">{html.escape(price_str)}</span>',
             f'<span class="zone-box-sub">{html.escape(trend_str)}</span>',
             "</div>",
-            '<div class="zone-box zone-floor">',
+            f'<div class="{floor_box_cls}">',
             f'<span class="zone-box-label">{html.escape(floor_box_label)}</span>',
             f'<span class="zone-box-value">{html.escape(floor_val)}</span>',
             f'<span class="zone-box-sub">{html.escape(floor_sub)}</span>',

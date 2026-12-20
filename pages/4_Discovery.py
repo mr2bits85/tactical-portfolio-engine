@@ -18,7 +18,7 @@ from sqlalchemy import select
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from auth import get_current_user
+from auth import get_current_user, get_or_create_user_record
 from database import SessionLocal
 from fundamentals_service import (
     MAX_UNCACHED_BATCH,
@@ -27,6 +27,7 @@ from fundamentals_service import (
 )
 from market_data_service import MarketDataService, ensure_utc
 from models import TickerQuantRatings
+from portfolio_strategy_service import PortfolioStrategyService
 from quant_ratings_service import (
     ASSET_CLASS_ETF,
     ASSET_CLASS_STOCK,
@@ -50,7 +51,7 @@ from security_guardrails import (
     SecurityGuardrailService,
     classify_security,
 )
-from ui_components import format_et_timestamp, render_sidebar
+from ui_components import escape_md_dollars, format_et_timestamp, render_sidebar
 
 st.set_page_config(
     page_title="Tactical Portfolio Engine - Discovery",
@@ -115,6 +116,16 @@ st.caption(
 
 session = SessionLocal()
 try:
+    disc_flash = st.session_state.pop("discovery_flash", None)
+    if disc_flash:
+        st.success(escape_md_dollars(disc_flash))
+
+    current_user_id = None
+    if current_user and isinstance(current_user, dict) and current_user.get("email"):
+        current_user_id = current_user.get("id")
+        if current_user_id is None:
+            current_user_id = get_or_create_user_record(session, current_user["email"]).id
+
     quant_svc = QuantRatingsService(session)
     q_status = quant_svc.get_ratings_status()
 
@@ -512,6 +523,41 @@ try:
                 "Payout %": st.column_config.NumberColumn("Payout %", format="%.0f%%"),
             },
         )
+
+        # Quick Watchlist Adder from Screener Results
+        if current_user_id is not None and visible_syms:
+            st.markdown("")
+            strat_svc = PortfolioStrategyService(session)
+            existing_wl = set(strat_svc.get_user_watchlist_map(current_user_id).keys())
+            wl_c1, wl_c2, wl_c3 = st.columns([3.2, 1.4, 1.2])
+            with wl_c1:
+                wl_picks = st.multiselect(
+                    "⭐ Add Screener Result(s) to Watchlist",
+                    options=visible_syms,
+                    format_func=lambda s: f"{s} ★ (already watched)" if s in existing_wl else s,
+                    placeholder="Pick symbol(s) from the table above to add to your Deploy Capital Watchlist...",
+                    key="disc_watchlist_multiselect",
+                )
+            with wl_c2:
+                st.write("")
+                st.write("")
+                if st.button(
+                    "⭐ Add to Watchlist",
+                    type="primary",
+                    disabled=not wl_picks,
+                    use_container_width=True,
+                    key="disc_add_wl_btn",
+                ):
+                    for sym_add in wl_picks:
+                        strat_svc.add_to_watchlist(current_user_id, sym_add)
+                    st.session_state["discovery_flash"] = (
+                        f"⭐ Added **{', '.join(wl_picks)}** to your Watchlist — open **💰 Deploy Capital** to see their Buy-Zone ranking."
+                    )
+                    st.rerun()
+            with wl_c3:
+                st.write("")
+                st.write("")
+                st.page_link("pages/7_Deploy_Capital.py", label="💰 Deploy Capital", use_container_width=True)
 
 except Exception as exc:
     st.error(f"An error occurred loading Discovery: {exc}")

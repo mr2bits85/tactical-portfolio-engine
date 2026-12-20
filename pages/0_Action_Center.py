@@ -31,9 +31,11 @@ from portfolio_strategy_service import (
     BUCKET_UNASSIGNED,
     DEDICATED_MANAGER_SYMBOLS,
     DEFAULT_REVIEW_SNOOZE_DAYS,
+    PRIORITY_ON_TRACK,
     PRIORITY_OPPORTUNITY,
     PRIORITY_SORT_ORDER,
     PRIORITY_URGENT,
+    THESIS_RECHECK_DAYS,
     AccountPositionInput,
     MarketRegimeSnapshot,
     PortfolioStrategyService,
@@ -644,15 +646,61 @@ try:
             eff_summary = primary.recommended_order_summary if primary else ev.status_badge
             eff_plan = primary.position_plan if primary else ev.position_plan
 
+            prox = getattr(ev, "alert_proximity", None)
+            is_locked_thesis = eff_rule in ("CORE_THESIS_CONFIRMED", "CORE_THESIS_HOLD_ONLY")
+            is_near_floor_alert = bool(
+                prox is not None
+                and prox.alert_needed
+                and eff_rule in ("CORE_HEALTHY_HOLD", "CORE_THESIS_CONFIRMED", "CORE_THESIS_HOLD_ONLY")
+                and (
+                    (is_locked_thesis and ev.trigger_price is not None)
+                    or ev.zones.review_floor is not None
+                )
+            )
+            eff_alert_price = (
+                ev.trigger_price
+                if (is_locked_thesis and ev.trigger_price is not None)
+                else ev.zones.review_floor
+            )
+            can_mark_alert_set = bool(
+                is_near_floor_alert and (eff_prio == PRIORITY_ON_TRACK or is_locked_thesis)
+            )
+            ack_trigger = eff_alert_price if can_mark_alert_set else eff_trigger
+            ack_rule = f"{eff_rule}_ALERT" if can_mark_alert_set else eff_rule
+
             ack_eval = evaluate_acknowledgement_state(
                 ack_row=active_core_acks.get(sym),
-                current_rule_name=eff_rule,
-                current_trigger_price=eff_trigger,
+                current_rule_name=ack_rule,
+                current_trigger_price=ack_trigger,
             )
 
-            # Surface all unacknowledged Urgent & Opportunity Core items
-            if ack_eval.status != ACK_ACTIVE and eff_prio in (PRIORITY_URGENT, PRIORITY_OPPORTUNITY):
-                if eff_rule == "CORE_THESIS_EXIT_PLAN":
+            # Surface Urgent, Opportunity, AND proximity-triggered Near-Floor / Locked Guardrail Alert items
+            # (Far-away healthy Core awareness levels stay quietly out of the Action Center!)
+            if ack_eval.status != ACK_ACTIVE and (
+                eff_prio in (PRIORITY_URGENT, PRIORITY_OPPORTUNITY) or is_near_floor_alert
+            ):
+                is_alert_only = is_near_floor_alert and eff_prio == PRIORITY_ON_TRACK
+                disp_badge = "🔔 Set Fidelity Alert" if is_alert_only else eff_badge
+                if can_mark_alert_set and prox is not None:
+                    disp_summary = (
+                        f"Set Fidelity Price Alert at {_fmt_currency(eff_alert_price)} ({prox.reason})"
+                        if is_alert_only
+                        else f"{eff_summary} · Set Fidelity Alert at {_fmt_currency(eff_alert_price)}"
+                    )
+                else:
+                    disp_summary = eff_summary
+
+                if can_mark_alert_set and is_alert_only:
+                    gp_text = (
+                        f"Set Fidelity Price Alert at {_fmt_currency(eff_alert_price)} "
+                        f"({ev.zones.review_floor_label})"
+                    )
+                elif eff_rule == "CORE_THESIS_CONFIRMED" and eff_prio == PRIORITY_OPPORTUNITY:
+                    gp_text = (
+                        f"Set Fidelity Alert at {_fmt_currency(eff_alert_price)}; "
+                        f"in Buy Zone ({_fmt_currency(pass2.buy_zone_low)}–{_fmt_currency(pass2.buy_zone_high)})"
+                    )
+                elif eff_rule == "CORE_THESIS_EXIT_PLAN":
                     trim_str = (
                         f"Trim 50% at {_fmt_currency(pass2.bounce_target_price)} ({pass2.bounce_target_label})"
                         if pass2.bounce_target_price is not None
@@ -682,8 +730,13 @@ try:
                         "symbol": sym,
                         "priority": eff_prio,
                         "rule_name": eff_rule,
-                        "badge": eff_badge,
-                        "summary": eff_summary,
+                        "ack_rule": ack_rule,
+                        "ack_trigger": ack_trigger,
+                        "is_alert_only": is_alert_only,
+                        "can_mark_alert_set": can_mark_alert_set,
+                        "alert_snooze_days": THESIS_RECHECK_DAYS if is_locked_thesis else DEFAULT_REVIEW_SNOOZE_DAYS,
+                        "badge": disp_badge,
+                        "summary": disp_summary,
                         "plan": eff_plan,
                         "gameplan_text": gp_text,
                         "live_price": live_p,
@@ -787,7 +840,11 @@ try:
         else:
             for item in core_queue:
                 sym = item["symbol"]
-                q_cls = "queue-urgent" if item["priority"] == PRIORITY_URGENT else "queue-opportunity"
+                q_cls = (
+                    "queue-urgent"
+                    if item["priority"] == PRIORITY_URGENT
+                    else ("queue-on-track" if item.get("is_alert_only") else "queue-opportunity")
+                )
                 price_txt = _fmt_currency(item["live_price"])
                 resurf_html = (
                     f'<div style="font-size:0.8rem;color:#9a3412;">🔔 {html.escape(item["reason"])}</div>'
@@ -810,7 +867,8 @@ try:
                 )
                 st.markdown(row_html, unsafe_allow_html=True)
                 is_thesis_rev = item.get("rule_name") == "CORE_THESIS_REVIEW"
-                bc1, bc2, bc3, _bsp = st.columns([1.4, 1.3, 1.1, 2.2])
+                can_mark_alert = bool(item.get("can_mark_alert_set"))
+                bc1, bc2, bc3, _bsp = st.columns([1.4, 1.45, 1.15, 2.0])
                 with bc1:
                     if st.button("➕ Add to Gameplan", key=f"ac_core_gp_{sym}", use_container_width=True):
                         strategy_service.add_gameplan_item(
@@ -831,6 +889,27 @@ try:
                             st.session_state["selected_detail_symbol"] = sym
                             st.query_params["symbol"] = sym
                             st.switch_page("pages/6_Stock_Detail.py")
+                    elif can_mark_alert:
+                        if st.button(
+                            "✅ Mark Alert Set",
+                            type="primary",
+                            key=f"ac_core_alert_set_{sym}",
+                            use_container_width=True,
+                        ):
+                            strategy_service.mark_action_acknowledged(
+                                user_id=current_user_id,
+                                symbol=sym,
+                                bucket=BUCKET_CORE,
+                                action_type="ALERT_SET",
+                                rule_name=item.get("ack_rule") or item["rule_name"],
+                                recommended_price=item.get("ack_trigger"),
+                                details=item["summary"],
+                                snooze_days=int(item.get("alert_snooze_days") or DEFAULT_REVIEW_SNOOZE_DAYS),
+                            )
+                            st.session_state["action_center_flash"] = (
+                                f"✅ Marked Fidelity alert set for **{sym}** ({_fmt_currency(item.get('ack_trigger'))})."
+                            )
+                            st.rerun()
                     else:
                         if st.button("🏛️ Open in Core", key=f"ac_core_port_{sym}", use_container_width=True):
                             st.session_state["portfolio_active_tab"] = "CORE"

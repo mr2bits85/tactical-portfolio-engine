@@ -29,7 +29,12 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from market_data_service import ensure_utc, format_et_timestamp
-from models import RecommendationActions, UserGameplanItems, UserTickerSettings
+from models import (
+    RecommendationActions,
+    UserGameplanItems,
+    UserTargetWatchlists,
+    UserTickerSettings,
+)
 from quant_ratings_service import QuantRatingResult
 
 # ---------------------------------------------------------------------------
@@ -142,6 +147,22 @@ THESIS_INTACT: str = "INTACT"
 THESIS_HOLD_ONLY: str = "HOLD_ONLY"
 THESIS_EXIT_PLAN: str = "EXIT_PLAN"
 THESIS_RECHECK_DAYS: int = 45
+
+# Proximity-Aware Guardrail Alerts & Deploy Capital Buy-Zone Windows (max of fixed % or 1.5x ATR)
+CORE_ALERT_PROXIMITY_PCT: float = 10.0
+CORE_ALERT_PROXIMITY_MAX_PCT: float = 20.0
+NEAR_BUY_ZONE_DEFAULT_PCT: float = 5.0
+NEAR_BUY_ZONE_MAX_PCT: float = 15.0
+PROXIMITY_ATR_MULTIPLIER: float = 1.5
+
+# Deploy Capital Opportunity Groups & Quality Pruning Gates
+OPP_GROUP_IN_ZONE: str = "IN_BUY_ZONE"
+OPP_GROUP_NEAR_ZONE: str = "NEAR_BUY_ZONE"
+OPP_GROUP_EXTENDED: str = "EXTENDED"
+OPP_GROUP_EXCLUDED: str = "EXCLUDED"
+DEPLOY_DEFAULT_MIN_SCORE: float = 70.0
+DEPLOY_DEFAULT_MIN_QUALITY: float = 35.0
+DEPLOY_PATIENCE_GAP_PTS: float = 10.0
 
 # Pass 1 Quality Grades
 QUALITY_STRONG: str = "Strong"
@@ -462,6 +483,45 @@ class MomentumZones:
 
 
 @dataclass(frozen=True)
+class GuardrailAlertProximity:
+    """Distinguishes whether a Core Guardrail Floor warrants an active Fidelity alert vs. passive awareness."""
+
+    alert_needed: bool
+    cushion_pct: Optional[float]
+    effective_threshold_pct: float
+    atr_expanded: bool
+    is_locked_thesis: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class BuyOpportunityEvaluation:
+    """Quality + Price/Entry buy opportunity ranking for Deploy Capital (Holdings + Watchlist)."""
+
+    symbol: str
+    source: str  # "Core", "Momentum", or "Watchlist"
+    group: str  # OPP_GROUP_IN_ZONE, OPP_GROUP_NEAR_ZONE, OPP_GROUP_EXTENDED, OPP_GROUP_EXCLUDED
+    exclude_reason: Optional[str]
+    total_score: float  # 0–100 (Quality 60 + Price 40)
+    quality_score: float  # 0–60
+    price_score: float  # 0–40
+    live_price: Optional[float]
+    buy_zone_low: Optional[float]
+    buy_zone_high: Optional[float]
+    buy_zone_label: str
+    custom_buy_target: Optional[float]
+    structural_floor: Optional[float]
+    structural_floor_label: str
+    distance_to_zone_pct: Optional[float]  # 0 inside; >0 above buy_zone_high; <0 below buy_zone_low
+    effective_near_window_pct: float
+    atr_expanded: bool
+    alert_price: Optional[float]
+    capped_upside_pct: Optional[float]
+    summary_note: str
+    score_reasons: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class CoreEvaluation:
     """Present-tense Core position plan + forward-looking add guidance."""
 
@@ -476,6 +536,7 @@ class CoreEvaluation:
     review_reasons: Tuple[str, ...] = ()
     thesis_decision: Optional[UserThesisDecision] = None
     has_review_trigger: bool = False
+    alert_proximity: Optional[GuardrailAlertProximity] = None
 
 
 @dataclass(frozen=True)
@@ -1993,6 +2054,384 @@ def _compute_core_zones(
     )
 
 
+def compute_atr_adjusted_window(
+    live_price: Optional[float],
+    atr_14: Optional[float],
+    base_pct: float,
+    atr_multiplier: float = PROXIMITY_ATR_MULTIPLIER,
+    max_pct: float = NEAR_BUY_ZONE_MAX_PCT,
+) -> Tuple[float, bool]:
+    """
+    Return `(effective_pct, atr_expanded)` using `max(base_pct, atr_multiplier * ATR / live_price)`
+    capped at `max_pct` so high-volatility stocks get a wider proximity window while calm stocks
+    keep the fixed baseline percentage.
+    """
+    eff_base = float(base_pct)
+    if live_price is not None and live_price > 0 and atr_14 is not None and atr_14 > 0:
+        atr_pct = (float(atr_multiplier) * float(atr_14) / float(live_price)) * 100.0
+        if atr_pct > eff_base:
+            return (round(min(float(max_pct), atr_pct), 2), True)
+    return (round(eff_base, 2), False)
+
+
+def evaluate_guardrail_alert_proximity(
+    live_price: Optional[float],
+    floor_price: Optional[float],
+    atr_14: Optional[float] = None,
+    is_locked_thesis: bool = False,
+    base_pct: float = CORE_ALERT_PROXIMITY_PCT,
+    atr_multiplier: float = PROXIMITY_ATR_MULTIPLIER,
+) -> GuardrailAlertProximity:
+    """
+    Determine whether a Core holding's Guardrail Floor warrants an active Fidelity Price Alert
+    (`cushion <= max(base_pct, 1.5x ATR)` or an explicitly locked Thesis Review guardrail) vs.
+    a passive awareness level only.
+    """
+    eff_thresh, atr_exp = compute_atr_adjusted_window(
+        live_price=live_price,
+        atr_14=atr_14,
+        base_pct=base_pct,
+        atr_multiplier=atr_multiplier,
+        max_pct=CORE_ALERT_PROXIMITY_MAX_PCT,
+    )
+    if live_price is None or live_price <= 0 or floor_price is None or floor_price <= 0:
+        return GuardrailAlertProximity(
+            alert_needed=False,
+            cushion_pct=None,
+            effective_threshold_pct=eff_thresh,
+            atr_expanded=atr_exp,
+            is_locked_thesis=is_locked_thesis,
+            reason="Floor level unavailable",
+        )
+
+    cushion_pct = ((float(live_price) - float(floor_price)) / float(live_price)) * 100.0
+    win_tag = f"{eff_thresh:.1f}%{' (1.5×ATR)' if atr_exp else ''}"
+
+    if is_locked_thesis:
+        return GuardrailAlertProximity(
+            alert_needed=True,
+            cushion_pct=round(cushion_pct, 2),
+            effective_threshold_pct=eff_thresh,
+            atr_expanded=atr_exp,
+            is_locked_thesis=True,
+            reason=f"Locked thesis guardrail ({cushion_pct:.1f}% below live)",
+        )
+
+    if cushion_pct <= eff_thresh:
+        return GuardrailAlertProximity(
+            alert_needed=True,
+            cushion_pct=round(cushion_pct, 2),
+            effective_threshold_pct=eff_thresh,
+            atr_expanded=atr_exp,
+            is_locked_thesis=False,
+            reason=f"Near floor ({cushion_pct:.1f}% below live · inside {win_tag} alert window)",
+        )
+
+    return GuardrailAlertProximity(
+        alert_needed=False,
+        cushion_pct=round(cushion_pct, 2),
+        effective_threshold_pct=eff_thresh,
+        atr_expanded=atr_exp,
+        is_locked_thesis=False,
+        reason=f"{cushion_pct:.1f}% cushion — awareness level only (alerts inside {win_tag})",
+    )
+
+
+def evaluate_buy_opportunity(
+    symbol: str,
+    source: str,
+    live_price: Optional[float],
+    technicals: Optional[StockTechnicals],
+    pass1: Optional[Pass1QualityResult],
+    pass2: Optional[Pass2TechnicalResult],
+    quant_rating_result: Optional[QuantRatingResult] = None,
+    capped_upside_pct: Optional[float] = None,
+    custom_buy_target: Optional[float] = None,
+    near_zone_pct: float = NEAR_BUY_ZONE_DEFAULT_PCT,
+    thesis_rule_name: Optional[str] = None,
+    bucket: Optional[str] = None,
+    risk_tier: Optional[int] = None,
+    exclude_tier1: bool = True,
+) -> BuyOpportunityEvaluation:
+    """
+    Pure Quality + Price/Entry buy-opportunity evaluator for Deploy Capital (Holdings + Watchlist).
+    Separates eligible stocks cleanly into:
+      - `IN_BUY_ZONE`: inside [buy_zone_low, buy_zone_high] (or <= optional custom_buy_target)
+      - `NEAR_BUY_ZONE`: within `max(near_zone_pct, 1.5x ATR)` of the Buy Zone
+      - `EXTENDED`: valid candidate waiting for a pullback
+      - `EXCLUDED`: blocked (Falling Knife, Hold & Watch, Exit Plan, Do Not Trade, Tier 1, or missing price)
+    """
+    sym = (symbol or "").strip().upper()
+    atr_14 = technicals.atr_14 if (technicals is not None and technicals.is_available) else None
+    eff_near_pct, atr_exp = compute_atr_adjusted_window(
+        live_price=live_price,
+        atr_14=atr_14,
+        base_pct=near_zone_pct,
+        atr_multiplier=PROXIMITY_ATR_MULTIPLIER,
+        max_pct=NEAR_BUY_ZONE_MAX_PCT,
+    )
+
+    buy_low = pass2.buy_zone_low if pass2 is not None else None
+    buy_high = pass2.buy_zone_high if pass2 is not None else None
+    buy_label = pass2.buy_zone_label if pass2 is not None else "Unavailable"
+    floor = pass2.structural_floor if pass2 is not None else None
+    floor_label = pass2.structural_floor_label if pass2 is not None else "Unavailable"
+
+    def _excluded(reason: str) -> BuyOpportunityEvaluation:
+        return BuyOpportunityEvaluation(
+            symbol=sym,
+            source=source,
+            group=OPP_GROUP_EXCLUDED,
+            exclude_reason=reason,
+            total_score=0.0,
+            quality_score=0.0,
+            price_score=0.0,
+            live_price=live_price,
+            buy_zone_low=buy_low,
+            buy_zone_high=buy_high,
+            buy_zone_label=buy_label,
+            custom_buy_target=custom_buy_target,
+            structural_floor=floor,
+            structural_floor_label=floor_label,
+            distance_to_zone_pct=None,
+            effective_near_window_pct=eff_near_pct,
+            atr_expanded=atr_exp,
+            alert_price=buy_high,
+            capped_upside_pct=capped_upside_pct,
+            summary_note=reason,
+            score_reasons=(reason,),
+        )
+
+    # 1. Hard eligibility guardrails
+    if live_price is None or live_price <= 0:
+        return _excluded("Live price unavailable (fail-closed)")
+    if bucket == BUCKET_DO_NOT_TRADE:
+        return _excluded("Assigned to Do Not Trade bucket")
+    if thesis_rule_name == "CORE_THESIS_HOLD_ONLY":
+        return _excluded("Hold & Watch active (new capital paused)")
+    if thesis_rule_name == "CORE_THESIS_EXIT_PLAN":
+        return _excluded("Weakened thesis (Exit / Trim Plan active)")
+    if exclude_tier1 and risk_tier == 1:
+        return _excluded("Tier 1 Tax Trap excluded (MLP / K-1 / PFIC)")
+    if technicals is not None and technicals.is_available and technicals.is_falling_knife:
+        return _excluded("Falling Knife active — wait for 20-Day EMA stabilization")
+    if (buy_low is None or buy_high is None) and (custom_buy_target is None or custom_buy_target <= 0):
+        return _excluded("Insufficient history to compute a Buy Zone")
+
+    # 2. Classify Buy Zone Group: IN_BUY_ZONE vs NEAR_BUY_ZONE vs EXTENDED
+    group = OPP_GROUP_EXTENDED
+    dist_pct: Optional[float] = None
+    alert_price: Optional[float] = buy_high
+    hit_custom = bool(
+        custom_buy_target is not None
+        and custom_buy_target > 0
+        and live_price <= custom_buy_target
+        and (floor is None or live_price >= floor)
+    )
+    in_tech_zone = bool(
+        buy_low is not None
+        and buy_high is not None
+        and buy_low <= live_price <= buy_high
+    )
+
+    if in_tech_zone or hit_custom:
+        group = OPP_GROUP_IN_ZONE
+        dist_pct = 0.0
+        alert_price = custom_buy_target if hit_custom and not in_tech_zone else buy_high
+    else:
+        # Check distance to technical Buy Zone or custom target
+        dist_above_tech: Optional[float] = (
+            ((live_price - buy_high) / buy_high) * 100.0
+            if (buy_high is not None and buy_high > 0 and live_price > buy_high)
+            else None
+        )
+        dist_above_custom: Optional[float] = (
+            ((live_price - custom_buy_target) / custom_buy_target) * 100.0
+            if (custom_buy_target is not None and custom_buy_target > 0 and live_price > custom_buy_target)
+            else None
+        )
+        dist_below_tech: Optional[float] = (
+            ((live_price - buy_low) / buy_low) * 100.0  # negative value
+            if (buy_low is not None and buy_low > 0 and live_price < buy_low)
+            else None
+        )
+
+        # Pick nearest upper trigger (tech Buy Zone top vs custom buy target)
+        upper_candidates: List[Tuple[float, float]] = []
+        if dist_above_tech is not None and buy_high is not None:
+            upper_candidates.append((dist_above_tech, buy_high))
+        if dist_above_custom is not None and custom_buy_target is not None:
+            upper_candidates.append((dist_above_custom, custom_buy_target))
+
+        if upper_candidates:
+            best_dist, best_alert = min(upper_candidates, key=lambda x: x[0])
+            dist_pct = round(best_dist, 2)
+            alert_price = best_alert
+            if best_dist <= eff_near_pct:
+                group = OPP_GROUP_NEAR_ZONE
+        elif dist_below_tech is not None:
+            # Slightly below Buy Zone low but still above structural support (and not falling knife)
+            dist_pct = round(dist_below_tech, 2)
+            alert_price = buy_low
+            above_floor = floor is None or live_price >= floor
+            if above_floor and abs(dist_below_tech) <= eff_near_pct:
+                group = OPP_GROUP_NEAR_ZONE
+
+    # 3. Quality Score (0–60 pts)
+    reasons: List[str] = []
+    # 3a. Composite Quality (0–38 pts)
+    base_q: Optional[float] = None
+    if pass1 is not None and pass1.composite_score is not None:
+        base_q = float(pass1.composite_score)
+    elif quant_rating_result is not None and quant_rating_result.is_available and quant_rating_result.quant_rating is not None:
+        base_q = float(quant_rating_result.quant_rating)
+
+    if base_q is not None:
+        comp_pts = max(0.0, min(38.0, ((base_q - 1.0) / 4.0) * 38.0))
+        reasons.append(f"Quality {base_q:.2f}/5")
+    else:
+        comp_pts = 19.0  # Neutral midpoint when ratings missing
+        reasons.append("Quality: Neutral (no rating)")
+
+    # 3b. Relative Strength vs SPY / Sector (0–12 pts)
+    rs_pts = 6.0
+    if pass1 is not None:
+        if pass1.rs_label == "Outperforming":
+            rs_pts = 12.0 if pass1.rs_sector_label == "Outperforming" else 10.5
+            reasons.append("Outperforming SPY")
+        elif pass1.rs_label == "Lagging":
+            rs_pts = 4.0 if pass1.rs_sector_label == "Outperforming" else 2.0
+            reasons.append("Lagging SPY")
+        else:
+            rs_pts = 7.5 if pass1.rs_sector_label == "Outperforming" else 6.5
+
+    # 3c. Optional Fresh Personal Conviction (0–10 pts; neutral 5 when Not Rated)
+    conv_pts = 5.0
+    if pass1 is not None and pass1.conviction is not None and pass1.conviction.is_available and pass1.conviction.score is not None:
+        conv_pts = float(pass1.conviction.score) * 2.0
+        reasons.append(f"Conv {pass1.conviction.score}/5")
+
+    quality_score = round(max(0.0, min(60.0, comp_pts + rs_pts + conv_pts)), 1)
+
+    # 4. Price / Entry Score (0–40 pts)
+    # 4a. Buy Zone Position & Margin (0–22 pts)
+    if group == OPP_GROUP_IN_ZONE:
+        if buy_low is not None and buy_high is not None and buy_high > buy_low and in_tech_zone:
+            # Closer to buy_low = deeper pullback inside support = higher score (16..22)
+            depth = max(0.0, min(1.0, (buy_high - live_price) / (buy_high - buy_low)))
+            zone_pts = 16.0 + (depth * 6.0)
+        else:
+            zone_pts = 19.0
+        reasons.append("In Buy Zone")
+    elif group == OPP_GROUP_NEAR_ZONE:
+        if dist_pct is not None and dist_pct < 0:
+            zone_pts = 15.0
+            reasons.append(f"{abs(dist_pct):.1f}% below zone (above floor)")
+        else:
+            d_pos = max(0.0, dist_pct or 0.0)
+            ratio = max(0.0, min(1.0, 1.0 - (d_pos / max(eff_near_pct, 0.5))))
+            zone_pts = 6.0 + (ratio * 8.0)
+            reasons.append(f"+{d_pos:.1f}% to Buy Zone")
+    else:
+        d_pos = max(0.0, dist_pct or 0.0)
+        zone_pts = max(0.0, 5.0 - (d_pos * 0.25))
+
+    # 4b. Capped Wall Street Target Upside (0–12 pts; neutral 5 pts if unavailable)
+    if capped_upside_pct is not None:
+        clamped_up = max(-15.0, min(45.0, float(capped_upside_pct)))
+        upside_pts = ((clamped_up + 15.0) / 60.0) * 12.0
+        reasons.append(f"Target {capped_upside_pct:+.1f}%")
+    else:
+        upside_pts = 5.0
+
+    # 4c. Technical Posture Bonus (0–6 pts)
+    posture = pass2.posture if pass2 is not None else None
+    posture_pts = {
+        POSTURE_BUY_ZONE: 6.0,
+        POSTURE_RECOVERY: 5.0,
+        POSTURE_UPTREND: 4.0,
+        POSTURE_WEAK: 1.0,
+        POSTURE_EXTENDED: 0.0,
+    }.get(posture or "", 2.5)
+
+    price_score = round(max(0.0, min(40.0, zone_pts + upside_pts + posture_pts)), 1)
+    total_score = round(min(100.0, quality_score + price_score), 1)
+
+    # 5. Concise actionable note
+    win_lbl = f"{eff_near_pct:.1f}%{' (1.5×ATR)' if atr_exp else ''}"
+    if group == OPP_GROUP_IN_ZONE:
+        if hit_custom and not in_tech_zone and custom_buy_target is not None:
+            summary_note = f"At or below your Custom Target (${custom_buy_target:,.2f}) — ready to scale in."
+        elif buy_low is not None and buy_high is not None:
+            summary_note = (
+                f"Inside Buy Zone (${buy_low:,.2f}–${buy_high:,.2f}, {buy_label}) — "
+                f"scale in 2 tranches (50% now, 50% near ${buy_low:,.2f})."
+            )
+        else:
+            summary_note = "Inside Buy Zone — ready for Tranche 1 entry."
+    elif group == OPP_GROUP_NEAR_ZONE:
+        if dist_pct is not None and dist_pct < 0 and buy_low is not None:
+            summary_note = (
+                f"{abs(dist_pct):.1f}% below Buy Zone low (${buy_low:,.2f}) while holding above structural support — "
+                "watch for reversal confirmation before entering."
+            )
+        elif alert_price is not None and dist_pct is not None:
+            summary_note = (
+                f"+{dist_pct:.1f}% above Buy Zone (inside {win_lbl} window) — "
+                f"set Fidelity Price Alert at ${alert_price:,.2f}."
+            )
+        else:
+            summary_note = f"Approaching Buy Zone (inside {win_lbl} window)."
+    else:
+        if dist_pct is not None and alert_price is not None:
+            summary_note = f"Extended (+{dist_pct:.1f}% above ${alert_price:,.2f}) — wait for a pullback."
+        else:
+            summary_note = "Extended above Buy Zone — wait for a pullback."
+
+    return BuyOpportunityEvaluation(
+        symbol=sym,
+        source=source,
+        group=group,
+        exclude_reason=None,
+        total_score=total_score,
+        quality_score=quality_score,
+        price_score=price_score,
+        live_price=live_price,
+        buy_zone_low=buy_low,
+        buy_zone_high=buy_high,
+        buy_zone_label=buy_label,
+        custom_buy_target=custom_buy_target,
+        structural_floor=floor,
+        structural_floor_label=floor_label,
+        distance_to_zone_pct=dist_pct,
+        effective_near_window_pct=eff_near_pct,
+        atr_expanded=atr_exp,
+        alert_price=alert_price,
+        capped_upside_pct=capped_upside_pct,
+        summary_note=summary_note,
+        score_reasons=tuple(reasons),
+    )
+
+
+def passes_deploy_quality_gate(
+    opp: BuyOpportunityEvaluation,
+    min_score: float = DEPLOY_DEFAULT_MIN_SCORE,
+    min_quality: Optional[float] = DEPLOY_DEFAULT_MIN_QUALITY,
+) -> Tuple[bool, Optional[str]]:
+    """
+    Prune low-scoring or low-quality buy opportunities from the main actionable lists.
+    Returns `(passes, reason_if_filtered)`.
+    """
+    reasons: List[str] = []
+    if opp.total_score < float(min_score):
+        reasons.append(f"Score {opp.total_score:.0f}/100 < {float(min_score):.0f}")
+    if min_quality is not None and opp.quality_score < float(min_quality):
+        reasons.append(f"Quality {opp.quality_score:.0f}/60 < {float(min_quality):.0f} (value-trap guard)")
+    if reasons:
+        return (False, " · ".join(reasons))
+    return (True, None)
+
+
 def evaluate_core_position(
     symbol: str,
     live_price: Optional[float],
@@ -2212,6 +2651,12 @@ def evaluate_core_position(
             and zones.buy_zone_high is not None
             and zones.buy_zone_low <= live_price <= zones.buy_zone_high
         )
+        locked_prox = evaluate_guardrail_alert_proximity(
+            live_price=live_price,
+            floor_price=eff_guardrail,
+            atr_14=technicals.atr_14 if technicals.is_available else None,
+            is_locked_thesis=True,
+        )
         return CoreEvaluation(
             symbol=sym,
             priority=PRIORITY_OPPORTUNITY if in_buy else PRIORITY_ON_TRACK,
@@ -2227,6 +2672,7 @@ def evaluate_core_position(
             review_reasons=tuple(review_reasons),
             thesis_decision=thesis_decision,
             has_review_trigger=has_review_trigger,
+            alert_proximity=locked_prox,
         )
 
     # 0c. Explicit User HOLD_ONLY Decision (Hold & Watch — Guardrail Active, New Capital Paused)
@@ -2241,6 +2687,12 @@ def evaluate_core_position(
             f" (auto-rechecks {thesis_decision.expires_at.strftime('%b %d')})"
             if thesis_decision.expires_at is not None
             else ""
+        )
+        locked_prox = evaluate_guardrail_alert_proximity(
+            live_price=live_price,
+            floor_price=eff_guardrail,
+            atr_14=technicals.atr_14 if technicals.is_available else None,
+            is_locked_thesis=True,
         )
         return CoreEvaluation(
             symbol=sym,
@@ -2260,6 +2712,7 @@ def evaluate_core_position(
             review_reasons=tuple(review_reasons),
             thesis_decision=thesis_decision,
             has_review_trigger=has_review_trigger,
+            alert_proximity=locked_prox,
         )
 
     # 1. URGENT: Structural / Fundamental Thesis Review
@@ -2348,11 +2801,33 @@ def evaluate_core_position(
         )
 
     # 4. OPPORTUNITY: Inside Buy Zone (2-Tranche Scale-In Window)
+    atr_14_core = technicals.atr_14 if (technicals is not None and technicals.is_available) else None
+    alert_prox = evaluate_guardrail_alert_proximity(
+        live_price=live_price,
+        floor_price=zones.review_floor,
+        atr_14=atr_14_core,
+        is_locked_thesis=False,
+    )
+    eff_near_pct, _ = compute_atr_adjusted_window(
+        live_price=live_price,
+        atr_14=atr_14_core,
+        base_pct=NEAR_BUY_ZONE_DEFAULT_PCT,
+        atr_multiplier=PROXIMITY_ATR_MULTIPLIER,
+        max_pct=NEAR_BUY_ZONE_MAX_PCT,
+    )
+
     if (
         zones.buy_zone_low is not None
         and zones.buy_zone_high is not None
         and zones.buy_zone_low <= live_price <= zones.buy_zone_high
     ):
+        floor_action_txt = (
+            f"Set a Fidelity Price Alert at {floor_str} ({zones.review_floor_label} — {alert_prox.cushion_pct:.1f}% below live)."
+            if (alert_prox.alert_needed and alert_prox.cushion_pct is not None)
+            else f"Awareness floor at {floor_str} ({zones.review_floor_label}, {alert_prox.cushion_pct:.1f}% cushion — no broker alert needed yet)."
+            if alert_prox.cushion_pct is not None
+            else f"Reference floor at {floor_str} ({zones.review_floor_label})."
+        )
         return CoreEvaluation(
             symbol=sym,
             priority=PRIORITY_OPPORTUNITY,
@@ -2361,7 +2836,7 @@ def evaluate_core_position(
             trigger_price=zones.buy_zone_high,
             position_plan=(
                 f"Core thesis intact inside accumulation support ({zones.buy_zone_label}). "
-                f"Keep Review Floor alert set at {floor_str} ({zones.review_floor_label})."
+                f"{floor_action_txt}"
             ),
             forward_add_note=(
                 f"Inside Buy Zone ({buy_range_str}). If adding capital, split into 2 tranches: "
@@ -2370,6 +2845,7 @@ def evaluate_core_position(
             zones=zones,
             thesis_decision=thesis_decision,
             has_review_trigger=has_review_trigger,
+            alert_proximity=alert_prox,
         )
 
     # 5. ON TRACK: Healthy Core Hold (or Bracketed Recovery when in Early Recovery without Thesis Review)
@@ -2381,11 +2857,17 @@ def evaluate_core_position(
         trigger_ref = zones.review_floor
     elif zones.buy_zone_high is not None and live_price > zones.buy_zone_high:
         pct_above = ((live_price - zones.buy_zone_high) / zones.buy_zone_high) * 100.0
-        add_note = (
-            f"Trading +{pct_above:.1f}% above Buy Zone ({buy_range_str}). "
-            f"Wait for a pullback — set a Fidelity Price Alert at ${zones.buy_zone_high:,.2f} for Tranche 1."
-        )
-        trigger_ref = zones.buy_zone_high
+        if pct_above <= eff_near_pct:
+            add_note = (
+                f"Approaching Buy Zone (+{pct_above:.1f}% above {buy_range_str}). "
+                f"If deploying cash, set a Fidelity Alert at ${zones.buy_zone_high:,.2f} for Tranche 1."
+            )
+        else:
+            add_note = (
+                f"Trading +{pct_above:.1f}% above Buy Zone ({buy_range_str}). "
+                "Wait for a pullback (reference zone only when deploying cash; no alert needed yet)."
+            )
+        trigger_ref = zones.review_floor if alert_prox.alert_needed else zones.buy_zone_high
     elif zones.buy_zone_low is not None and live_price < zones.buy_zone_low:
         add_note = (
             f"Below Buy Zone ({buy_range_str}) with structural support still intact above {floor_str}. "
@@ -2396,20 +2878,34 @@ def evaluate_core_position(
         add_note = "Monitor moving averages for next pullback entry."
         trigger_ref = zones.review_floor
 
+    if alert_prox.alert_needed and alert_prox.cushion_pct is not None:
+        win_lbl = f"{alert_prox.effective_threshold_pct:.1f}%{' ATR' if alert_prox.atr_expanded else ''} window"
+        pos_plan_healthy = (
+            f"Core thesis & structure intact, but trading within {alert_prox.cushion_pct:.1f}% of floor ({win_lbl}). "
+            f"Set a Fidelity Price Alert at {floor_str} ({zones.review_floor_label})."
+        )
+    elif alert_prox.cushion_pct is not None:
+        pos_plan_healthy = (
+            f"Core thesis & structure intact ({alert_prox.cushion_pct:.1f}% cushion above {floor_str} "
+            f"{zones.review_floor_label} awareness floor — no broker alert needed yet)."
+        )
+    else:
+        pos_plan_healthy = (
+            f"Core thesis & structure intact. Reference Guardrail Floor: {floor_str} ({zones.review_floor_label})."
+        )
+
     return CoreEvaluation(
         symbol=sym,
         priority=PRIORITY_ON_TRACK,
         status_badge="✅ Healthy Core Hold",
         rule_name="CORE_HEALTHY_HOLD",
         trigger_price=trigger_ref,
-        position_plan=(
-            f"Core thesis & structure intact. Hold existing shares with a Guardrail Floor alert at "
-            f"{floor_str} ({zones.review_floor_label})."
-        ),
+        position_plan=pos_plan_healthy,
         forward_add_note=add_note,
         zones=zones,
         thesis_decision=thesis_decision,
         has_review_trigger=has_review_trigger,
+        alert_proximity=alert_prox,
     )
 
 
@@ -4065,6 +4561,112 @@ class PortfolioStrategyService:
                 delete(UserGameplanItems).where(
                     UserGameplanItems.id == item_id,
                     UserGameplanItems.user_id == user_id,
+                )
+            )
+            self.session.commit()
+            return bool(res.rowcount and res.rowcount > 0)
+        except Exception:
+            self.session.rollback()
+            raise
+
+    # ------------------------------------------------------------------
+    # Personal Watchlist CRUD (Reuses existing `user_target_watchlists`)
+    # ------------------------------------------------------------------
+
+    def get_user_watchlist(self, user_id: int) -> List[UserTargetWatchlists]:
+        """Return active monitored watchlist rows for `user_id`, sorted by symbol."""
+        stmt = (
+            select(UserTargetWatchlists)
+            .where(
+                UserTargetWatchlists.user_id == user_id,
+                UserTargetWatchlists.is_monitored.is_(True),
+            )
+            .order_by(UserTargetWatchlists.symbol.asc())
+        )
+        return list(self.session.execute(stmt).scalars().all())
+
+    def get_user_watchlist_map(self, user_id: int) -> Dict[str, Optional[float]]:
+        """Return `{SYMBOL: custom_buy_target}` for all active monitored watchlist entries."""
+        rows = self.get_user_watchlist(user_id)
+        return {
+            (r.symbol or "").strip().upper(): (
+                float(r.custom_buy_target)
+                if r.custom_buy_target is not None and float(r.custom_buy_target) > 0
+                else None
+            )
+            for r in rows
+            if r.symbol and str(r.symbol).strip()
+        }
+
+    def is_in_watchlist(self, user_id: int, symbol: str) -> bool:
+        """Check whether `symbol` is actively on `user_id`'s watchlist."""
+        sym = (symbol or "").strip().upper()[:20]
+        if not sym:
+            return False
+        row = self.session.execute(
+            select(UserTargetWatchlists.id).where(
+                UserTargetWatchlists.user_id == user_id,
+                UserTargetWatchlists.symbol == sym,
+                UserTargetWatchlists.is_monitored.is_(True),
+            )
+        ).first()
+        return row is not None
+
+    def add_to_watchlist(
+        self,
+        user_id: int,
+        symbol: str,
+        custom_buy_target: Optional[float] = None,
+    ) -> UserTargetWatchlists:
+        """Idempotently add or update `symbol` on `user_id`'s watchlist."""
+        sym = (symbol or "").strip().upper()[:20]
+        if not sym:
+            raise ValueError("Symbol cannot be empty.")
+        clean_target: Optional[float] = None
+        if custom_buy_target is not None:
+            t_val = float(custom_buy_target)
+            if t_val > 0 and math.isfinite(t_val):
+                clean_target = round(t_val, 4)
+
+        try:
+            existing = self.session.execute(
+                select(UserTargetWatchlists).where(
+                    UserTargetWatchlists.user_id == user_id,
+                    UserTargetWatchlists.symbol == sym,
+                )
+            ).scalars().first()
+            if existing is not None:
+                existing.is_monitored = True
+                if custom_buy_target is not None:
+                    existing.custom_buy_target = clean_target
+                self.session.commit()
+                self.session.refresh(existing)
+                return existing
+
+            row = UserTargetWatchlists(
+                user_id=user_id,
+                symbol=sym,
+                custom_buy_target=clean_target,
+                is_monitored=True,
+            )
+            self.session.add(row)
+            self.session.commit()
+            self.session.refresh(row)
+            return row
+        except Exception:
+            self.session.rollback()
+            raise
+
+    def remove_from_watchlist(self, user_id: int, symbol: str) -> bool:
+        """Remove `symbol` from `user_id`'s active watchlist (strictly per-user)."""
+        sym = (symbol or "").strip().upper()[:20]
+        if not sym:
+            return False
+        try:
+            res = self.session.execute(
+                delete(UserTargetWatchlists).where(
+                    UserTargetWatchlists.user_id == user_id,
+                    UserTargetWatchlists.symbol == sym,
                 )
             )
             self.session.commit()

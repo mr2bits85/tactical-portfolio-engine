@@ -1240,6 +1240,173 @@ class TestBundleCLogicCalibrationAndDoNotTrade(unittest.TestCase):
         self.assertIn("Sell Trailing Stop % (GTC) 9 sh", plan_rocket.recommended_order_summary)
         self.assertIn("Limit Sell 3 sh, trail 6 sh", plan_rocket.recommended_order_summary)
 
+    def test_atr_adjusted_proximity_alerts_watchlist_crud_and_buy_opportunity_ranking(self):
+        from portfolio_strategy_service import (
+            BUCKET_DO_NOT_TRADE,
+            OPP_GROUP_EXCLUDED,
+            OPP_GROUP_EXTENDED,
+            OPP_GROUP_IN_ZONE,
+            OPP_GROUP_NEAR_ZONE,
+            compute_atr_adjusted_window,
+            evaluate_buy_opportunity,
+            evaluate_guardrail_alert_proximity,
+        )
+
+        # 1. ATR-adjusted window: calm stock keeps fixed %, volatile stock expands to 1.5x ATR (capped)
+        win_calm, exp_calm = compute_atr_adjusted_window(live_price=100.0, atr_14=1.5, base_pct=5.0)
+        self.assertEqual(win_calm, 5.0)
+        self.assertFalse(exp_calm)
+
+        win_vol, exp_vol = compute_atr_adjusted_window(live_price=100.0, atr_14=6.0, base_pct=5.0)
+        self.assertAlmostEqual(win_vol, 9.0, places=2)
+        self.assertTrue(exp_vol)
+
+        win_cap, exp_cap = compute_atr_adjusted_window(live_price=100.0, atr_14=20.0, base_pct=5.0, max_pct=15.0)
+        self.assertEqual(win_cap, 15.0)
+        self.assertTrue(exp_cap)
+
+        # 2. Core Guardrail Floor proximity alerts
+        # Calm stock with 16% cushion -> awareness only (no alert needed)
+        prox_far = evaluate_guardrail_alert_proximity(live_price=100.0, floor_price=84.0, atr_14=2.0)
+        self.assertFalse(prox_far.alert_needed)
+        self.assertAlmostEqual(prox_far.cushion_pct, 16.0, places=1)
+
+        # Calm stock with 7% cushion -> alert needed (<= 10%)
+        prox_near = evaluate_guardrail_alert_proximity(live_price=100.0, floor_price=93.0, atr_14=2.0)
+        self.assertTrue(prox_near.alert_needed)
+
+        # Volatile stock (ATR 8.0 -> 1.5x ATR = 12%) with 11% cushion -> alert needed!
+        prox_vol = evaluate_guardrail_alert_proximity(live_price=100.0, floor_price=89.0, atr_14=8.0)
+        self.assertTrue(prox_vol.alert_needed)
+        self.assertTrue(prox_vol.atr_expanded)
+        self.assertAlmostEqual(prox_vol.effective_threshold_pct, 12.0, places=1)
+
+        # Locked thesis guardrail always alerts even with >10% cushion
+        prox_locked = evaluate_guardrail_alert_proximity(
+            live_price=100.0, floor_price=80.0, atr_14=1.5, is_locked_thesis=True
+        )
+        self.assertTrue(prox_locked.alert_needed)
+        self.assertTrue(prox_locked.is_locked_thesis)
+
+        # 3. Watchlist CRUD + strict per-user isolation
+        from models import Users
+
+        user_other = Users(email="user_other@test.local", role="user")
+        self.session.add(user_other)
+        self.session.commit()
+
+        self.svc.add_to_watchlist(self.user.id, "msft", custom_buy_target=410.0)
+        self.svc.add_to_watchlist(self.user.id, "MSFT", custom_buy_target=405.0)  # idempotent update
+        self.svc.add_to_watchlist(self.user.id, "NVDA")
+        self.svc.add_to_watchlist(user_other.id, "AVGO")
+
+        wl_a = self.svc.get_user_watchlist_map(self.user.id)
+        wl_b = self.svc.get_user_watchlist_map(user_other.id)
+        self.assertEqual(set(wl_a.keys()), {"MSFT", "NVDA"})
+        self.assertAlmostEqual(wl_a["MSFT"], 405.0, places=2)
+        self.assertIsNone(wl_a["NVDA"])
+        self.assertEqual(set(wl_b.keys()), {"AVGO"})
+        self.assertTrue(self.svc.is_in_watchlist(self.user.id, "MSFT"))
+        self.assertFalse(self.svc.is_in_watchlist(self.user.id, "AVGO"))
+
+        # User A cannot delete User B's watchlist entry
+        self.assertFalse(self.svc.remove_from_watchlist(self.user.id, "AVGO"))
+        self.assertTrue(self.svc.is_in_watchlist(user_other.id, "AVGO"))
+        self.assertTrue(self.svc.remove_from_watchlist(self.user.id, "NVDA"))
+        self.assertEqual(set(self.svc.get_user_watchlist_map(self.user.id).keys()), {"MSFT"})
+
+        # 4. Buy Opportunity Evaluation: IN_BUY_ZONE vs NEAR_BUY_ZONE (ATR-expanded) vs EXTENDED vs EXCLUDED
+        now = datetime.now(timezone.utc)
+        q_strong = QuantRatingResult(
+            raw_symbol="AVGO", matched_symbol="AVGO", asset_class="STOCK",
+            name="Broadcom", quant_rating=4.9, sa_analyst_rating=4.3, wall_street_rating=4.5,
+            quant_ranking=5, uploaded_at=now, is_stale=False, is_available=True,
+        )
+        q_mid = QuantRatingResult(
+            raw_symbol="OLD", matched_symbol="OLD", asset_class="STOCK",
+            name="Mid Co", quant_rating=2.6, sa_analyst_rating=2.8, wall_street_rating=2.9,
+            quant_ranking=1500, uploaded_at=now, is_stale=False, is_available=True,
+        )
+
+        # In Buy Zone (Core uptrend Buy Zone = 100 SMA $90 to 50 SMA $96): high quality beats mid quality
+        tech_in = _make_tech(
+            symbol="AVGO", ema_20=102.0, sma_50=96.0, sma_50_slope_pct=2.0,
+            sma_100=90.0, sma_200=85.0, high_52=110.0, low_10=94.0, atr_14=2.5,
+        )
+        p1_hi = evaluate_pass1_quality("AVGO", 94.0, tech_in, quant_rating_result=q_strong)
+        p2_in = evaluate_pass2_technicals("AVGO", 94.0, tech_in, bucket=BUCKET_CORE)
+        opp_hi = evaluate_buy_opportunity(
+            "AVGO", "Core", 94.0, tech_in, p1_hi, p2_in,
+            quant_rating_result=q_strong, capped_upside_pct=30.0,
+        )
+        p1_mid = evaluate_pass1_quality("OLD", 94.0, tech_in, quant_rating_result=q_mid)
+        opp_mid = evaluate_buy_opportunity(
+            "OLD", "Watchlist", 94.0, tech_in, p1_mid, p2_in,
+            quant_rating_result=q_mid, capped_upside_pct=5.0,
+        )
+        self.assertEqual(opp_hi.group, OPP_GROUP_IN_ZONE)
+        self.assertEqual(opp_mid.group, OPP_GROUP_IN_ZONE)
+        self.assertGreater(opp_hi.total_score, opp_mid.total_score)
+
+        # Volatile stock +7.4% above Core Buy Zone high ($94): ATR 6.0 on $101 -> 1.5x ATR = 8.91% -> catches NEAR_BUY_ZONE!
+        tech_vol = _make_tech(
+            symbol="MU", ema_20=100.0, sma_50=94.0, sma_50_slope_pct=3.0,
+            sma_100=88.0, sma_200=80.0, high_52=112.0, low_10=92.0, atr_14=6.0,
+        )
+        p1_vol = evaluate_pass1_quality("MU", 101.0, tech_vol, quant_rating_result=q_strong)
+        p2_vol = evaluate_pass2_technicals("MU", 101.0, tech_vol, bucket=BUCKET_CORE)
+        opp_near = evaluate_buy_opportunity(
+            "MU", "Core", 101.0, tech_vol, p1_vol, p2_vol,
+            quant_rating_result=q_strong, near_zone_pct=5.0,
+        )
+        self.assertEqual(opp_near.group, OPP_GROUP_NEAR_ZONE)
+        self.assertTrue(opp_near.atr_expanded)
+        self.assertAlmostEqual(opp_near.alert_price, 94.0, places=2)
+
+        # Calm stock +12% above Buy Zone high -> EXTENDED
+        tech_ext = _make_tech(
+            symbol="CALM", ema_20=100.0, sma_50=95.0, sma_50_slope_pct=2.0,
+            sma_100=90.0, sma_200=85.0, high_52=115.0, low_10=95.0, atr_14=1.5,
+        )
+        p1_ext = evaluate_pass1_quality("CALM", 112.0, tech_ext, quant_rating_result=q_strong)
+        p2_ext = evaluate_pass2_technicals("CALM", 112.0, tech_ext, bucket=BUCKET_CORE)
+        opp_ext = evaluate_buy_opportunity("CALM", "Watchlist", 112.0, tech_ext, p1_ext, p2_ext)
+        self.assertEqual(opp_ext.group, OPP_GROUP_EXTENDED)
+
+        # Exclusions: Hold & Watch, Do Not Trade, Tier 1 Tax Trap
+        opp_hold = evaluate_buy_opportunity(
+            "AVGO", "Core", 98.0, tech_in, p1_hi, p2_in, thesis_rule_name="CORE_THESIS_HOLD_ONLY"
+        )
+        self.assertEqual(opp_hold.group, OPP_GROUP_EXCLUDED)
+        opp_dnt = evaluate_buy_opportunity(
+            "F", "Do Not Trade", 98.0, tech_in, p1_hi, p2_in, bucket=BUCKET_DO_NOT_TRADE
+        )
+        self.assertEqual(opp_dnt.group, OPP_GROUP_EXCLUDED)
+        opp_mlp = evaluate_buy_opportunity(
+            "EPD", "Watchlist", 98.0, tech_in, p1_hi, p2_in, risk_tier=1, exclude_tier1=True
+        )
+        self.assertEqual(opp_mlp.group, OPP_GROUP_EXCLUDED)
+
+        # 5. Deploy Capital Quality & Score Pruning Gate
+        from portfolio_strategy_service import passes_deploy_quality_gate
+
+        ok_hi, why_hi = passes_deploy_quality_gate(opp_hi, min_score=70.0, min_quality=35.0)
+        self.assertTrue(ok_hi)
+        self.assertIsNone(why_hi)
+
+        # Low-quality / mediocre setup in Buy Zone (like HSY ~61/100) is filtered cleanly
+        ok_mid, why_mid = passes_deploy_quality_gate(opp_mid, min_score=70.0, min_quality=35.0)
+        self.assertFalse(ok_mid)
+        self.assertIn("Quality", why_mid or "")
+
+        # Value-trap guard: even if score >= 70 purely from deep discount, Quality < 35 is caught
+        from dataclasses import replace
+
+        trap_opp = replace(opp_mid, total_score=72.0, quality_score=33.0, price_score=39.0)
+        ok_trap, why_trap = passes_deploy_quality_gate(trap_opp, min_score=70.0, min_quality=35.0)
+        self.assertFalse(ok_trap)
+        self.assertIn("value-trap guard", why_trap or "")
+
 
 if __name__ == "__main__":
     unittest.main()
