@@ -471,15 +471,14 @@ try:
             )
             tgt_val = yf_tgt if yf_tgt is not None else row.sa_target_price
 
-            upside_str = "—"
+            upside_val: Optional[float] = None
             if recent_p is not None and recent_p > 0 and tgt_val is not None and tgt_val > 0:
-                upside_pct = ((float(tgt_val) - recent_p) / recent_p) * 100.0
-                upside_str = f"{upside_pct:+.1f}%"
+                upside_val = round(((float(tgt_val) - recent_p) / recent_p) * 100.0, 1)
 
-            analyst_str = (
-                str(f_snap.analyst_count)
+            analyst_val: Optional[int] = (
+                int(f_snap.analyst_count)
                 if (f_snap and f_snap.is_available and f_snap.analyst_count is not None)
-                else "—"
+                else None
             )
 
             table_rows.append(
@@ -492,15 +491,27 @@ try:
                     "Factor Grades": _fmt_grade_summary(it["metrics"], row.asset_class),
                     "Size (Cap/AUM)": _fmt_cap(row.market_cap),
                     "Industry / Sub-Class": (row.sector_industry or "—")[:30],
-                    "Recent Price": f"${recent_p:,.2f}" if recent_p is not None else "—",
-                    "Target": f"${tgt_val:,.2f}" if tgt_val is not None else "—",
-                    "Target % Upside": upside_str,
-                    "Analysts": analyst_str,
-                    "Payout %": f"{it['payout_pct']:.0f}%" if it["payout_pct"] is not None else "—",
+                    "Recent Price": round(float(recent_p), 2) if recent_p is not None else None,
+                    "Target": round(float(tgt_val), 2) if tgt_val is not None else None,
+                    "Target % Upside": upside_val,
+                    "Analysts": analyst_val,
+                    "Payout %": round(float(it["payout_pct"]), 0) if it["payout_pct"] is not None else None,
                 }
             )
 
-        st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
+        st.dataframe(
+            pd.DataFrame(table_rows),
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Quant": st.column_config.NumberColumn("Quant", format="%.2f"),
+                "Recent Price": st.column_config.NumberColumn("Recent Price", format="$%.2f"),
+                "Target": st.column_config.NumberColumn("Target", format="$%.2f"),
+                "Target % Upside": st.column_config.NumberColumn("Target % Upside", format="%.1f%%"),
+                "Analysts": st.column_config.NumberColumn("Analysts", format="%d"),
+                "Payout %": st.column_config.NumberColumn("Payout %", format="%.0f%%"),
+            },
+        )
 
 except Exception as exc:
     st.error(f"An error occurred loading Discovery: {exc}")

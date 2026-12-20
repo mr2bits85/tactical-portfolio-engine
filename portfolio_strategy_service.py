@@ -137,8 +137,9 @@ CONVICTION_LABELS: Dict[int, str] = {
 RS_OUTPERFORM_THRESHOLD_PCT: float = 2.0
 RS_LAG_THRESHOLD_PCT: float = -2.0
 
-# Core Thesis Review Decisions (Bundle A)
+# Core Thesis Review Decisions (Bundle A + Hold & Watch)
 THESIS_INTACT: str = "INTACT"
+THESIS_HOLD_ONLY: str = "HOLD_ONLY"
 THESIS_EXIT_PLAN: str = "EXIT_PLAN"
 THESIS_RECHECK_DAYS: int = 45
 
@@ -1462,7 +1463,7 @@ def evaluate_thesis_decision_state(
       only resurfaces Thesis Review if a review condition is STILL active.
     """
     clean_status = (thesis_status or "").strip().upper() or None
-    if clean_status not in (THESIS_INTACT, THESIS_EXIT_PLAN):
+    if clean_status not in (THESIS_INTACT, THESIS_HOLD_ONLY, THESIS_EXIT_PLAN):
         return UserThesisDecision(
             status=None,
             guardrail_price=None,
@@ -1478,8 +1479,8 @@ def evaluate_thesis_decision_state(
     decided = ensure_utc(thesis_decided_at) if thesis_decided_at is not None else None
     expires = decided + timedelta(days=recheck_days) if decided is not None else None
 
-    # Early healing: stock fully recovered on its own while thesis was INTACT
-    if clean_status == THESIS_INTACT and not has_active_review_trigger:
+    # Early healing: stock fully recovered on its own while thesis was INTACT or HOLD_ONLY
+    if clean_status in (THESIS_INTACT, THESIS_HOLD_ONLY) and not has_active_review_trigger:
         return UserThesisDecision(
             status=clean_status,
             guardrail_price=thesis_guardrail_price,
@@ -1491,8 +1492,8 @@ def evaluate_thesis_decision_state(
             recheck_days=recheck_days,
         )
 
-    # Active guardrail checks for INTACT
-    if clean_status == THESIS_INTACT:
+    # Active guardrail checks for INTACT and HOLD_ONLY
+    if clean_status in (THESIS_INTACT, THESIS_HOLD_ONLY):
         if (
             live_price is not None
             and live_price > 0
@@ -1536,7 +1537,8 @@ def evaluate_thesis_decision_state(
 
     # 45-day timer re-evaluation: only resurface if review conditions are still active
     if expires is None or now > expires:
-        if clean_status == THESIS_INTACT and has_active_review_trigger:
+        if clean_status in (THESIS_INTACT, THESIS_HOLD_ONLY) and has_active_review_trigger:
+            mode_lbl = "Hold & Watch" if clean_status == THESIS_HOLD_ONLY else "Thesis Intact"
             return UserThesisDecision(
                 status=clean_status,
                 guardrail_price=thesis_guardrail_price,
@@ -1545,7 +1547,7 @@ def evaluate_thesis_decision_state(
                 is_active=False,
                 is_retriggered=True,
                 retrigger_reason=(
-                    f"Confirmed 'Thesis Intact' {recheck_days}+ days ago and structural review "
+                    f"Confirmed '{mode_lbl}' {recheck_days}+ days ago and structural review "
                     "conditions are still active — please re-verify."
                 ),
                 recheck_days=recheck_days,
@@ -2227,6 +2229,39 @@ def evaluate_core_position(
             has_review_trigger=has_review_trigger,
         )
 
+    # 0c. Explicit User HOLD_ONLY Decision (Hold & Watch — Guardrail Active, New Capital Paused)
+    if thesis_decision.is_active and thesis_decision.status == THESIS_HOLD_ONLY and has_review_trigger:
+        eff_guardrail = (
+            thesis_decision.guardrail_price
+            if (thesis_decision.guardrail_price is not None and thesis_decision.guardrail_price > 0)
+            else zones.review_floor
+        )
+        guardrail_str = f"${eff_guardrail:,.2f}" if eff_guardrail is not None else floor_str
+        exp_txt = (
+            f" (auto-rechecks {thesis_decision.expires_at.strftime('%b %d')})"
+            if thesis_decision.expires_at is not None
+            else ""
+        )
+        return CoreEvaluation(
+            symbol=sym,
+            priority=PRIORITY_ON_TRACK,
+            status_badge="⏸️ Hold & Watch",
+            rule_name="CORE_THESIS_HOLD_ONLY",
+            trigger_price=eff_guardrail,
+            position_plan=(
+                f"Hold & Watch active{exp_txt} — holding existing shares with a firm guardrail alert at "
+                f"{guardrail_str}. Auto-rechecks immediately if price breaks below {guardrail_str} or fundamentals weaken."
+            ),
+            forward_add_note=(
+                "New capital paused — Hold & Watch mode active. Do not add shares until the stock reclaims "
+                "its trend or you upgrade your decision to Intact — Open to Adding."
+            ),
+            zones=zones,
+            review_reasons=tuple(review_reasons),
+            thesis_decision=thesis_decision,
+            has_review_trigger=has_review_trigger,
+        )
+
     # 1. URGENT: Structural / Fundamental Thesis Review
     if review_reasons:
         reasons_text = "; ".join(review_reasons)
@@ -2237,8 +2272,8 @@ def evaluate_core_position(
         )
         pos_plan = (
             f"{retrigger_prefix}Thesis Review needed ({reasons_text}). Core holdings carry no blind stop — "
-            f"confirm Thesis Intact (locks guardrail at {floor_str} — {zones.review_floor_label}), "
-            "switch to an Exit / Trim Plan, or move to Momentum."
+            f"choose Intact — Open to Adding, Hold & Watch (no new capital; both lock guardrail at "
+            f"{floor_str} — {zones.review_floor_label}), or switch to an Exit / Trim Plan."
         )
         if technicals.is_falling_knife:
             add_note = (
@@ -2867,6 +2902,123 @@ def evaluate_momentum_position(
     )
 
 
+def _fmt_trader_plus_shares(qty: Optional[float]) -> str:
+    """Format a share count concisely for Fidelity Trader Plus order instructions."""
+    if qty is None or qty <= 0:
+        return "all sh"
+    q = float(qty)
+    if abs(q - round(q)) < 1e-6:
+        return f"{int(round(q)):,} sh"
+    return f"{q:,.4f}".rstrip("0").rstrip(".") + " sh"
+
+
+def _split_trader_plus_shares(
+    qty: Optional[float],
+    fraction: float = 0.5,
+) -> Tuple[Optional[float], Optional[float]]:
+    """
+    Split an account's share count into (primary_leg_shares, remaining_shares)
+    for Fidelity Trader Plus orders (where Sell bracket OCO requires a single Amount).
+    Uses whole-share half-up rounding when qty >= 2 so the OCO leg always uses whole shares.
+    """
+    if qty is None or qty <= 0:
+        return (None, None)
+    q = float(qty)
+    if q < 2.0:
+        return (q, 0.0)
+    whole_q = int(math.floor(q + 1e-9))
+    if abs(q - whole_q) < 1e-6:
+        primary = max(1, min(whole_q - 1, int(math.floor(whole_q * fraction + 0.5))))
+        return (float(primary), float(whole_q - primary))
+    primary = max(1, min(whole_q, int(math.floor(q * fraction + 0.5))))
+    rem = round(q - primary, 4)
+    if rem <= 1e-6:
+        return (q, 0.0)
+    return (float(primary), rem)
+
+
+def _format_trader_plus_momentum_order(
+    rule_name: str,
+    quantity: Optional[float],
+    live_price: Optional[float],
+    trigger_price: Optional[float],
+    bounce_target_price: Optional[float],
+    trailing_stop_pct: Optional[float],
+    fallback_order_type: str,
+    fallback_summary: str,
+) -> Tuple[str, str]:
+    """
+    Build a concise, glanceable Fidelity Trader Plus broker order label and instruction
+    tailored to exact account share counts and Trader Plus order-ticket mechanics.
+    """
+    qty_str = _fmt_trader_plus_shares(quantity)
+
+    if rule_name in ("MOMENTUM_DOWNSIDE_PLAN", "MOMENTUM_QUALITY_BREAKDOWN"):
+        if bounce_target_price is not None and trigger_price is not None:
+            trim_sh, rem_sh = _split_trader_plus_shares(quantity, 0.5)
+            if trim_sh is not None and rem_sh is not None and rem_sh > 0:
+                return (
+                    "SELL BRACKET OCO + STOP",
+                    f"Sell bracket (OCO, GTC) {_fmt_trader_plus_shares(trim_sh)}: "
+                    f"Upper Limit ${bounce_target_price:,.2f} / Lower Stop ${trigger_price:,.2f}  +  "
+                    f"Sell Stop (GTC) {_fmt_trader_plus_shares(rem_sh)} @ ${trigger_price:,.2f}",
+                )
+            return (
+                "SELL BRACKET OCO",
+                f"Sell bracket (OCO, GTC) {qty_str}: "
+                f"Upper Limit ${bounce_target_price:,.2f} / Lower Stop ${trigger_price:,.2f}",
+            )
+        if trigger_price is not None:
+            dist_txt = (
+                f" (-{((live_price - trigger_price) / live_price) * 100.0:.1f}%)"
+                if (live_price is not None and live_price > 0)
+                else ""
+            )
+            return (
+                "SELL STOP (GTC)",
+                f"Sell Stop Loss (GTC) {qty_str} @ ${trigger_price:,.2f}{dist_txt}",
+            )
+        return (fallback_order_type, fallback_summary)
+
+    if rule_name == "MOMENTUM_ROCKET_RIDE" and trailing_stop_pct is not None and trigger_price is not None:
+        if quantity is not None and quantity >= 3.0:
+            trim_sh, rem_sh = _split_trader_plus_shares(quantity, 1.0 / 3.0)
+            if trim_sh is not None and rem_sh is not None and rem_sh > 0:
+                return (
+                    "TRAILING STOP %",
+                    f"Sell Trailing Stop % (GTC) {qty_str} @ {trailing_stop_pct:.1f}% "
+                    f"(~${trigger_price:,.2f}) · opt: Limit Sell {_fmt_trader_plus_shares(trim_sh)}, "
+                    f"trail {_fmt_trader_plus_shares(rem_sh)}",
+                )
+        return (
+            "TRAILING STOP %",
+            f"Sell Trailing Stop % (GTC) {qty_str} @ {trailing_stop_pct:.1f}% (est. ${trigger_price:,.2f})",
+        )
+
+    if (
+        rule_name in ("MOMENTUM_PROFIT_RATCHET", "MOMENTUM_STRONG_RUNNER", "MOMENTUM_MACD_EXHAUSTION")
+        and trailing_stop_pct is not None
+        and trigger_price is not None
+    ):
+        return (
+            "TRAILING STOP %",
+            f"Sell Trailing Stop % (GTC) {qty_str} @ {trailing_stop_pct:.1f}% (est. ${trigger_price:,.2f})",
+        )
+
+    if rule_name == "MOMENTUM_ACTIVE_PROTECTION" and trigger_price is not None:
+        dist_txt = (
+            f" (-{((live_price - trigger_price) / live_price) * 100.0:.1f}%)"
+            if (live_price is not None and live_price > 0)
+            else ""
+        )
+        return (
+            "SELL STOP (GTC)",
+            f"Sell Stop Loss (GTC) {qty_str} @ ${trigger_price:,.2f}{dist_txt}",
+        )
+
+    return (fallback_order_type, fallback_summary)
+
+
 def evaluate_pass3_account_execution(
     symbol: str,
     bucket: str,
@@ -2954,6 +3106,29 @@ def evaluate_pass3_account_execution(
         if core_eval.rule_name == "CORE_THESIS_CONFIRMED":
             guard_str = f"${core_eval.trigger_price:,.2f}" if core_eval.trigger_price is not None else floor_str
             summary = f"Thesis Confirmed · Guardrail Alert {guard_str}"
+            return AccountExecutionPlan(
+                account_id=account_pos.account_id,
+                account_number=account_pos.account_number,
+                tax_treatment=account_pos.tax_treatment,
+                quantity=account_pos.quantity,
+                avg_cost=account_pos.avg_cost,
+                basis=account_pos.basis,
+                gain_pct=gain_pct,
+                priority=core_eval.priority,
+                status_badge=core_eval.status_badge,
+                rule_name=core_eval.rule_name,
+                order_type="GUARDRAIL ALERT",
+                trigger_price=core_eval.trigger_price,
+                bounce_target_price=pass2.bounce_target_price,
+                trailing_stop_pct=None,
+                trailing_stop_dollars=None,
+                recommended_order_summary=summary,
+                position_plan=f"{core_eval.position_plan}{rs_context}",
+            )
+
+        if core_eval.rule_name == "CORE_THESIS_HOLD_ONLY":
+            guard_str = f"${core_eval.trigger_price:,.2f}" if core_eval.trigger_price is not None else floor_str
+            summary = f"Hold & Watch · Guardrail Alert {guard_str} · No New Capital"
             return AccountExecutionPlan(
                 account_id=account_pos.account_id,
                 account_number=account_pos.account_number,
@@ -3063,7 +3238,22 @@ def evaluate_pass3_account_execution(
         floor_price = pass2.structural_floor
         floor_dist_pct = ((live_price - floor_price) / live_price) * 100.0
         reasons_text = "; ".join(pass1.reasons) or "weak quality & broken trend"
-        summary = f"Trim 50% on bounce {bounce_clause}; GTC Stop Floor at ${floor_price:,.2f} (-{floor_dist_pct:.1f}%)"
+        eff_bounce = pass2.bounce_target_price
+        if eff_bounce is None:
+            eff_bounce, _ = compute_bounce_target(live_price, technicals)
+        fallback_summary = (
+            f"Trim 50% on bounce {bounce_clause}; GTC Stop Floor at ${floor_price:,.2f} (-{floor_dist_pct:.1f}%)"
+        )
+        tp_order_type, tp_summary = _format_trader_plus_momentum_order(
+            rule_name="MOMENTUM_QUALITY_BREAKDOWN",
+            quantity=account_pos.quantity,
+            live_price=live_price,
+            trigger_price=floor_price,
+            bounce_target_price=eff_bounce,
+            trailing_stop_pct=None,
+            fallback_order_type="DOWNSIDE PLAN",
+            fallback_summary=fallback_summary,
+        )
         gain_note = f" (Account P/L: {gain_pct:+.1f}%)" if gain_pct is not None else ""
         return AccountExecutionPlan(
             account_id=account_pos.account_id,
@@ -3076,12 +3266,12 @@ def evaluate_pass3_account_execution(
             priority=PRIORITY_URGENT,
             status_badge="🛡️ Downside Action Plan",
             rule_name="MOMENTUM_QUALITY_BREAKDOWN",
-            order_type="DOWNSIDE PLAN",
+            order_type=tp_order_type,
             trigger_price=floor_price,
-            bounce_target_price=pass2.bounce_target_price,
+            bounce_target_price=eff_bounce,
             trailing_stop_pct=None,
             trailing_stop_dollars=None,
-            recommended_order_summary=summary,
+            recommended_order_summary=tp_summary,
             position_plan=(
                 f"Quality & technical breakdown ({reasons_text}){gain_note}. "
                 f"Consider trimming 50% on a bounce {bounce_clause} and placing a firm GTC Stop at "
@@ -3099,6 +3289,19 @@ def evaluate_pass3_account_execution(
         conviction=pass1.conviction,
         pass1=pass1,
     )
+    eff_bounce = pass2.bounce_target_price
+    if eff_bounce is None and mom_eval.rule_name == "MOMENTUM_DOWNSIDE_PLAN":
+        eff_bounce, _ = compute_bounce_target(live_price, technicals)
+    tp_order_type, tp_summary = _format_trader_plus_momentum_order(
+        rule_name=mom_eval.rule_name,
+        quantity=account_pos.quantity,
+        live_price=live_price,
+        trigger_price=mom_eval.trigger_price,
+        bounce_target_price=eff_bounce,
+        trailing_stop_pct=mom_eval.trailing_stop_pct,
+        fallback_order_type=mom_eval.order_type,
+        fallback_summary=mom_eval.recommended_order_summary,
+    )
     return AccountExecutionPlan(
         account_id=account_pos.account_id,
         account_number=account_pos.account_number,
@@ -3110,12 +3313,12 @@ def evaluate_pass3_account_execution(
         priority=mom_eval.priority,
         status_badge=mom_eval.status_badge,
         rule_name=mom_eval.rule_name,
-        order_type=mom_eval.order_type,
+        order_type=tp_order_type,
         trigger_price=mom_eval.trigger_price,
-        bounce_target_price=pass2.bounce_target_price,
+        bounce_target_price=eff_bounce,
         trailing_stop_pct=mom_eval.trailing_stop_pct,
         trailing_stop_dollars=mom_eval.trailing_stop_dollars,
-        recommended_order_summary=mom_eval.recommended_order_summary,
+        recommended_order_summary=tp_summary,
         position_plan=f"{mom_eval.position_plan}{rs_context}",
         leash_label=mom_eval.leash_label,
     )
@@ -3728,11 +3931,15 @@ class PortfolioStrategyService:
         if not sym:
             raise ValueError("Symbol cannot be empty.")
         clean_status = (thesis_status or "").strip().upper() or None
-        if clean_status is not None and clean_status not in (THESIS_INTACT, THESIS_EXIT_PLAN):
+        if clean_status is not None and clean_status not in (THESIS_INTACT, THESIS_HOLD_ONLY, THESIS_EXIT_PLAN):
             raise ValueError(f"Unsupported thesis_status '{thesis_status}'.")
 
         ts = ensure_utc(now_utc or datetime.now(timezone.utc)) if clean_status is not None else None
-        g_price = float(guardrail_price) if (clean_status == THESIS_INTACT and guardrail_price is not None and guardrail_price > 0) else None
+        g_price = (
+            float(guardrail_price)
+            if (clean_status in (THESIS_INTACT, THESIS_HOLD_ONLY) and guardrail_price is not None and guardrail_price > 0)
+            else None
+        )
 
         try:
             existing = self.session.execute(

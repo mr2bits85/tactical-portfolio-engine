@@ -889,6 +889,12 @@ h1, h2, h3 {
     border: 1px solid #86efac;
 }
 
+.action-badge.thesis-hold {
+    background-color: #e0f2fe;
+    color: #075985;
+    border: 1px solid #7dd3fc;
+}
+
 .action-badge.thesis-exit {
     background-color: #ffedd5;
     color: #9a3412;

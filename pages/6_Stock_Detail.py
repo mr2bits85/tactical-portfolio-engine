@@ -40,11 +40,15 @@ from portfolio_strategy_service import (
     CONVICTION_MAX_AGE_DAYS,
     QUALITY_STRONG,
     QUALITY_WEAK,
+    THESIS_EXIT_PLAN,
+    THESIS_HOLD_ONLY,
+    THESIS_INTACT,
     MarketRegimeSnapshot,
     PortfolioStrategyService,
     classify_quant_rating,
     compute_market_regime,
     compute_stock_technicals,
+    evaluate_core_position,
     evaluate_pass1_quality,
     evaluate_pass2_technicals,
     resolve_sector_etf,
@@ -55,6 +59,7 @@ from security_guardrails import (
     classify_security,
 )
 from ui_components import (
+    escape_md_dollars,
     format_et_timestamp,
     format_market_value_cell,
     format_price_cell,
@@ -318,7 +323,7 @@ if not current_user or not isinstance(current_user, dict) or not current_user.ge
 # One-shot flash messages
 detail_flash = st.session_state.pop("stock_detail_flash", None)
 if detail_flash:
-    st.success(detail_flash)
+    st.success(escape_md_dollars(detail_flash))
 
 session = SessionLocal()
 try:
@@ -354,8 +359,9 @@ try:
         or (held_symbols[0] if held_symbols else "AMD")
     )
 
-    # Top Navigation & Symbol Search Bar (single source of truth — no conflicting holdings dropdown)
-    top_c1, top_c2, top_c3, top_c4, top_c5 = st.columns([2.4, 1.3, 0.9, 1.0, 1.2])
+    # Top Navigation, Symbol Search & External Seeking Alpha Link
+    sa_url_sym = initial_sym.replace("/", ".").replace("-", ".")
+    top_c1, top_c2, top_c3, top_c4, top_c5, top_c6 = st.columns([2.2, 1.15, 0.75, 0.85, 1.15, 1.05])
     with top_c1:
         st.title(f"🔎 Stock Detail: {initial_sym}")
         st.caption(
@@ -386,6 +392,14 @@ try:
             key="stock_detail_refresh_btn",
         )
     with top_c5:
+        st.write("")
+        st.link_button(
+            "🔗 Seeking Alpha",
+            f"https://seekingalpha.com/symbol/{sa_url_sym}",
+            use_container_width=True,
+            help=f"Open {sa_url_sym} on Seeking Alpha in a new tab.",
+        )
+    with top_c6:
         st.write("")
         st.page_link("pages/1_Portfolio.py", label="← Portfolio", use_container_width=True)
 
@@ -531,6 +545,51 @@ try:
         bucket=eval_bucket,
     )
 
+    core_eval = None
+    if current_bucket == BUCKET_CORE:
+        user_thesis_decisions = strategy_service.get_all_user_thesis_decisions(current_user_id)
+        t_status, t_guardrail, t_decided_at = user_thesis_decisions.get(symbol, (None, None, None))
+        core_eval = evaluate_core_position(
+            symbol=symbol,
+            live_price=live_price,
+            technicals=tech,
+            quant_rating_result=quant_res,
+            thesis_status=t_status,
+            thesis_guardrail_price=t_guardrail,
+            thesis_decided_at=t_decided_at,
+            pass1=pass1,
+            fundamentals=fund_snap,
+        )
+
+        # Prominent Top-of-Page Core Thesis Review Banner (or Active Decision Summary)
+        if core_eval.rule_name == "CORE_THESIS_REVIEW":
+            reasons_txt = "; ".join(core_eval.review_reasons) if core_eval.review_reasons else "structural/fundamental trigger"
+            retrig_txt = (
+                f" **Re-triggered:** {core_eval.thesis_decision.retrigger_reason} "
+                if (core_eval.thesis_decision and core_eval.thesis_decision.is_retriggered and core_eval.thesis_decision.retrigger_reason)
+                else ""
+            )
+            st.error(
+                escape_md_dollars(
+                    f"🔍 **Thesis Review Needed ({reasons_txt}):**{retrig_txt} "
+                    "Review the ratings, Wall Street targets, chart, technicals, and your personal notes below, "
+                    "then select one of the three options at the **bottom of this page** to complete your Thesis Review."
+                )
+            )
+        elif core_eval.rule_name in ("CORE_THESIS_CONFIRMED", "CORE_THESIS_HOLD_ONLY", "CORE_THESIS_EXIT_PLAN"):
+            tr_c1, tr_c2 = st.columns([4.4, 1.2])
+            with tr_c1:
+                if core_eval.rule_name == "CORE_THESIS_CONFIRMED":
+                    st.success(escape_md_dollars(f"**{core_eval.status_badge}** — {core_eval.position_plan}"))
+                elif core_eval.rule_name == "CORE_THESIS_HOLD_ONLY":
+                    st.info(escape_md_dollars(f"**{core_eval.status_badge}** — {core_eval.position_plan}"))
+                else:
+                    st.warning(escape_md_dollars(f"**{core_eval.status_badge}** — {core_eval.position_plan}"))
+            with tr_c2:
+                if st.button("← Back to Core", key=f"detail_top_back_core_{symbol}", use_container_width=True):
+                    st.session_state["portfolio_active_tab"] = "CORE"
+                    st.switch_page("pages/1_Portfolio.py")
+
     # ==========================================================
     # Section 1: Live Quote, Bucket Selector & Seeking Alpha Ratings
     # ==========================================================
@@ -610,7 +669,7 @@ try:
             if q_metrics.get("short_interest_pct") is not None:
                 meta_bits.append(f"**Short Int:** {q_metrics['short_interest_pct']:.2f}%")
             if meta_bits:
-                st.caption(" · ".join(meta_bits))
+                st.caption(escape_md_dollars(" · ".join(meta_bits)))
 
     # ==========================================================
     # Section 1A: Wall Street Consensus, Fundamentals & Dividends (Bundle B)
@@ -647,14 +706,16 @@ try:
                     if resolved_tgt.live_upside_pct is not None
                     else ""
                 )
-                st.write(f"**Consensus Target:** {_fmt_currency(resolved_tgt.target_price)}{up_str}")
+                st.write(escape_md_dollars(f"**Consensus Target:** {_fmt_currency(resolved_tgt.target_price)}{up_str}"))
                 if resolved_tgt.target_low is not None and resolved_tgt.target_high is not None:
                     st.write(
-                        f"**Range (Low – High):** {_fmt_currency(resolved_tgt.target_low)} – "
-                        f"{_fmt_currency(resolved_tgt.target_high)}"
+                        escape_md_dollars(
+                            f"**Range (Low – High):** {_fmt_currency(resolved_tgt.target_low)} – "
+                            f"{_fmt_currency(resolved_tgt.target_high)}"
+                        )
                     )
                 if fund_snap.is_available and fund_snap.target_median_price is not None:
-                    st.write(f"**Median Target:** {_fmt_currency(fund_snap.target_median_price)}")
+                    st.write(escape_md_dollars(f"**Median Target:** {_fmt_currency(fund_snap.target_median_price)}"))
                 if fund_snap.is_available and fund_snap.recommendation_key:
                     rec_mean = f" ({fund_snap.recommendation_mean:.2f}/5)" if fund_snap.recommendation_mean else ""
                     st.write(f"**Consensus Rating:** {fund_snap.recommendation_key.upper()}{rec_mean}")
@@ -700,8 +761,10 @@ try:
                         f"{f'{inst * 100:.1f}%' if inst is not None else '—'}"
                     )
                     st.write(
-                        f"**Free Cash Flow / Cash:** {_fmt_large_usd(f_meta.get('freeCashflow'))} / "
-                        f"{_fmt_large_usd(f_meta.get('totalCash'))}"
+                        escape_md_dollars(
+                            f"**Free Cash Flow / Cash:** {_fmt_large_usd(f_meta.get('freeCashflow'))} / "
+                            f"{_fmt_large_usd(f_meta.get('totalCash'))}"
+                        )
                     )
                     if f_meta.get("earningsDate"):
                         st.write(f"**Next Earnings Est.:** {f_meta['earningsDate']}")
@@ -724,7 +787,7 @@ try:
 
             if div_rate is not None and float(div_rate) > 0:
                 y_str = f"{live_yield_pct:.2f}% (live)" if live_yield_pct is not None else "—"
-                st.write(f"**Annual Div Rate / Yield:** {_fmt_currency(div_rate)} · **{y_str}**")
+                st.write(escape_md_dollars(f"**Annual Div Rate / Yield:** {_fmt_currency(div_rate)} · **{y_str}**"))
                 if payout_pct is not None:
                     p_flag = " ⚠️ High payout (income-focused)" if payout_pct > 65.0 else ""
                     st.write(f"**Payout Ratio:** {payout_pct:.1f}%{p_flag}")
@@ -824,7 +887,7 @@ try:
                 st.write(f"**Relative Strength vs. SPY (20d / 60d):** `{rs20_txt}` / `{rs60_txt}`")
             st.write(f"**My Conviction ({CONVICTION_MAX_AGE_DAYS}d expiry):** {pass1.conviction.label}")
             if pass1.reasons:
-                st.write(f"**Key Signals:** {'; '.join(pass1.reasons)}")
+                st.write(escape_md_dollars(f"**Key Signals:** {'; '.join(pass1.reasons)}"))
             else:
                 st.write("**Key Signals:** Neutral / Developing")
 
@@ -854,10 +917,10 @@ try:
                 if pass2.structural_floor is not None
                 else "Unavailable"
             )
-            st.write(f"**Pullback Buy Zone:** {buy_z_txt}")
-            st.write(f"**Bounce / Trim Target:** {bounce_txt}")
-            st.write(f"**Structural Floor ({eval_bucket}):** {floor_txt}")
-            st.caption(f"🔭 {pass2.forward_add_note}")
+            st.write(escape_md_dollars(f"**Pullback Buy Zone:** {buy_z_txt}"))
+            st.write(escape_md_dollars(f"**Bounce / Trim Target:** {bounce_txt}"))
+            st.write(escape_md_dollars(f"**Structural Floor ({eval_bucket}):** {floor_txt}"))
+            st.caption(escape_md_dollars(f"🔭 {pass2.forward_add_note}"))
 
     # ==========================================================
     # Section 2: Your Position Summary (Per-Account Breakdown if Owned)
@@ -1112,6 +1175,119 @@ try:
             strategy_service.set_user_ticker_notes(current_user_id, symbol, notes_input)
             st.session_state["stock_detail_flash"] = f"✅ Saved personal notes for **{symbol}**."
             st.rerun()
+
+    # ==========================================================
+    # Section 7: Core Thesis Review Decision Panel (Bottom of Page)
+    # ==========================================================
+    if core_eval is not None and (
+        core_eval.rule_name == "CORE_THESIS_REVIEW"
+        or core_eval.has_review_trigger
+        or (core_eval.thesis_decision is not None and core_eval.thesis_decision.is_active)
+    ):
+        st.markdown("---")
+        st.subheader(f"🧭 Core Thesis Review for {symbol}")
+
+        if core_eval.rule_name == "CORE_THESIS_REVIEW" or not (
+            core_eval.thesis_decision is not None and core_eval.thesis_decision.is_active
+        ):
+            reasons_txt = "; ".join(core_eval.review_reasons) if core_eval.review_reasons else "structural/fundamental trigger"
+            guardrail_val = core_eval.zones.review_floor
+            guardrail_lbl = (
+                f" (${_fmt_currency(guardrail_val).lstrip('$')})"
+                if guardrail_val is not None
+                else ""
+            )
+            st.warning(
+                escape_md_dollars(
+                    f"**Review Triggered:** {reasons_txt}. "
+                    f"Select your decision below — **Intact** and **Hold & Watch** both lock an automatic guardrail floor at "
+                    f"**{_fmt_currency(guardrail_val)}** ({core_eval.zones.review_floor_label}) and auto-recheck after 45 days."
+                )
+            )
+            td1, td2, td3 = st.columns([1.8, 1.8, 1.4])
+            with td1:
+                if st.button(
+                    f"🛡️ Intact — Open to Adding{guardrail_lbl}",
+                    type="primary",
+                    key=f"detail_thesis_intact_{symbol}",
+                    use_container_width=True,
+                ):
+                    strategy_service.set_user_thesis_decision(
+                        user_id=current_user_id,
+                        symbol=symbol,
+                        thesis_status=THESIS_INTACT,
+                        guardrail_price=guardrail_val,
+                    )
+                    st.session_state["core_just_decided_symbol"] = symbol
+                    st.session_state["portfolio_active_tab"] = "CORE"
+                    st.session_state["stock_detail_flash"] = (
+                        f"🛡️ Completed Thesis Review for **{symbol}** → **Intact — Open to Adding**"
+                        + (f" (guardrail **{_fmt_currency(guardrail_val)}**)." if guardrail_val else ".")
+                    )
+                    st.rerun()
+            with td2:
+                if st.button(
+                    f"⏸️ Hold & Watch — No New Capital{guardrail_lbl}",
+                    key=f"detail_thesis_hold_{symbol}",
+                    use_container_width=True,
+                ):
+                    strategy_service.set_user_thesis_decision(
+                        user_id=current_user_id,
+                        symbol=symbol,
+                        thesis_status=THESIS_HOLD_ONLY,
+                        guardrail_price=guardrail_val,
+                    )
+                    st.session_state["core_just_decided_symbol"] = symbol
+                    st.session_state["portfolio_active_tab"] = "CORE"
+                    st.session_state["stock_detail_flash"] = (
+                        f"⏸️ Completed Thesis Review for **{symbol}** → **Hold & Watch (No New Capital)**"
+                        + (f" (guardrail **{_fmt_currency(guardrail_val)}**)." if guardrail_val else ".")
+                    )
+                    st.rerun()
+            with td3:
+                if st.button(
+                    "✂️ Weakened (Exit Plan)",
+                    key=f"detail_thesis_exit_{symbol}",
+                    use_container_width=True,
+                ):
+                    strategy_service.set_user_thesis_decision(
+                        user_id=current_user_id,
+                        symbol=symbol,
+                        thesis_status=THESIS_EXIT_PLAN,
+                    )
+                    st.session_state["core_just_decided_symbol"] = symbol
+                    st.session_state["portfolio_active_tab"] = "CORE"
+                    st.session_state["stock_detail_flash"] = (
+                        f"✂️ Completed Thesis Review for **{symbol}** → **Exit / Trim Plan**."
+                    )
+                    st.rerun()
+        else:
+            with st.container(border=True):
+                st.markdown(f"#### Active Decision: {core_eval.status_badge}")
+                st.write(escape_md_dollars(f"**🛡️ Existing Shares Plan:** {core_eval.position_plan}"))
+                if core_eval.rule_name != "CORE_THESIS_EXIT_PLAN":
+                    st.write(escape_md_dollars(f"**➕ Adding Capital Plan:** {core_eval.forward_add_note}"))
+                ab1, ab2, _ab_sp = st.columns([1.4, 1.4, 2.8])
+                with ab1:
+                    if st.button(
+                        "← Back to Portfolio (Core)",
+                        type="primary",
+                        key=f"detail_btm_back_core_{symbol}",
+                        use_container_width=True,
+                    ):
+                        st.session_state["portfolio_active_tab"] = "CORE"
+                        st.switch_page("pages/1_Portfolio.py")
+                with ab2:
+                    if st.button(
+                        "↩️ Change Thesis Decision",
+                        key=f"detail_btm_reset_decision_{symbol}",
+                        use_container_width=True,
+                    ):
+                        strategy_service.clear_user_thesis_decision(current_user_id, symbol)
+                        st.session_state["stock_detail_flash"] = (
+                            f"Cleared Thesis Decision for **{symbol}** — choose a new option below."
+                        )
+                        st.rerun()
 
 except Exception as exc:
     st.error(f"An error occurred loading Stock Detail: {exc}")

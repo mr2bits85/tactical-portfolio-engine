@@ -534,8 +534,9 @@ class TestPart2ThreePassAndMultiAccount(unittest.TestCase):
         )
         self.assertEqual(plan_ira.rule_name, "MOMENTUM_STRONG_RUNNER")
         self.assertEqual(plan_ira.order_type, "TRAILING STOP %")
+        self.assertIn("Sell Trailing Stop % (GTC) 10 sh", plan_ira.recommended_order_summary)
         self.assertEqual(plan_roth.rule_name, "MOMENTUM_DOWNSIDE_PLAN")
-        self.assertEqual(plan_roth.order_type, "DOWNSIDE PLAN")
+        self.assertIn(plan_roth.order_type, ("SELL BRACKET OCO + STOP", "SELL STOP (GTC)"))
         self.assertIn("$", plan_roth.recommended_order_summary)
         self.assertLess(plan_roth.trigger_price, 140.0)
 
@@ -1082,6 +1083,162 @@ class TestBundleCLogicCalibrationAndDoNotTrade(unittest.TestCase):
         self.assertIsNone(p1_low_c.divergence_warning)
         self.assertIsNotNone(p1_low_c.conviction_review_note)
         self.assertIn("Conviction review suggested", p1_low_c.conviction_review_note)
+
+    def test_hold_and_watch_thesis_middle_ground_lifecycle(self):
+        from portfolio_strategy_service import THESIS_HOLD_ONLY
+
+        now = datetime(2026, 12, 20, 14, 0, tzinfo=timezone.utc)
+        tech_impaired = _make_tech(
+            symbol="AMD", ema_20=458.0, sma_50=494.0, sma_50_slope_pct=-6.0,
+            sma_100=510.0, sma_200=452.0, high_52=700.0, low_10=420.0, atr_14=20.0,
+            rsi_14=57.0, is_falling_knife=False,
+        )
+
+        # 1. Persist HOLD_ONLY with guardrail price in DB
+        self.svc.set_user_category(self.user.id, "AMD", BUCKET_CORE)
+        self.svc.set_user_thesis_decision(self.user.id, "AMD", THESIS_HOLD_ONLY, guardrail_price=452.0, now_utc=now)
+        saved = self.svc.get_all_user_thesis_decisions(self.user.id)
+        self.assertEqual(saved["AMD"][0], THESIS_HOLD_ONLY)
+        self.assertAlmostEqual(saved["AMD"][1], 452.0, places=2)
+
+        # 2. Active Hold & Watch -> PRIORITY_ON_TRACK, paused capital copy, guardrail locked
+        ev_hold = evaluate_core_position(
+            "AMD", live_price=512.0, technicals=tech_impaired,
+            thesis_status=THESIS_HOLD_ONLY, thesis_guardrail_price=452.0,
+            thesis_decided_at=now - timedelta(days=4), as_of_utc=now,
+        )
+        self.assertEqual(ev_hold.rule_name, "CORE_THESIS_HOLD_ONLY")
+        self.assertEqual(ev_hold.priority, PRIORITY_ON_TRACK)
+        self.assertEqual(ev_hold.status_badge, "⏸️ Hold & Watch")
+        self.assertAlmostEqual(ev_hold.trigger_price, 452.0, places=2)
+        self.assertIn("New capital paused", ev_hold.forward_add_note)
+
+        # Pass 3 stays synchronized with CORE_THESIS_HOLD_ONLY
+        p1 = evaluate_pass1_quality("AMD", 512.0, tech_impaired)
+        p2 = evaluate_pass2_technicals("AMD", 512.0, tech_impaired, bucket=BUCKET_CORE)
+        ap = evaluate_pass3_account_execution(
+            "AMD", BUCKET_CORE, 512.0,
+            AccountPositionInput(1, "ROTH", "ROTH", 10.0, 500.0, 5000.0),
+            tech_impaired, p1, p2,
+            thesis_status=THESIS_HOLD_ONLY, thesis_guardrail_price=452.0,
+            thesis_decided_at=now - timedelta(days=4), as_of_utc=now,
+        )
+        self.assertEqual(ap.rule_name, "CORE_THESIS_HOLD_ONLY")
+        self.assertIn("No New Capital", ap.recommended_order_summary)
+
+        # 3. Guardrail breach ($440 < $452) -> auto-retriggers Thesis Review immediately
+        ev_broke = evaluate_core_position(
+            "AMD", live_price=440.0, technicals=tech_impaired,
+            thesis_status=THESIS_HOLD_ONLY, thesis_guardrail_price=452.0,
+            thesis_decided_at=now - timedelta(days=4), as_of_utc=now,
+        )
+        self.assertEqual(ev_broke.rule_name, "CORE_THESIS_REVIEW")
+        self.assertTrue(ev_broke.thesis_decision.is_retriggered)
+
+        # 4. 45+ days elapsed while still impaired -> resurfaces Thesis Review mentioning Hold & Watch
+        ev_exp = evaluate_core_position(
+            "AMD", live_price=512.0, technicals=tech_impaired,
+            thesis_status=THESIS_HOLD_ONLY, thesis_guardrail_price=452.0,
+            thesis_decided_at=now - timedelta(days=46), as_of_utc=now,
+        )
+        self.assertEqual(ev_exp.rule_name, "CORE_THESIS_REVIEW")
+        self.assertTrue(ev_exp.thesis_decision.is_retriggered)
+        self.assertIn("Hold & Watch", ev_exp.thesis_decision.retrigger_reason)
+
+        # 5. Early healing when stock recovers (< 25% off 52W high & above 200 SMA)
+        tech_healed = _make_tech(
+            symbol="AMD", ema_20=590.0, sma_50=560.0, sma_50_slope_pct=3.0,
+            sma_100=530.0, sma_200=480.0, high_52=658.0, low_10=570.0, atr_14=15.0,
+            rsi_14=60.0, is_falling_knife=False,
+        )
+        ev_healed = evaluate_core_position(
+            "AMD", live_price=600.0, technicals=tech_healed,
+            thesis_status=THESIS_HOLD_ONLY, thesis_guardrail_price=452.0,
+            thesis_decided_at=now - timedelta(days=10), as_of_utc=now,
+        )
+        self.assertEqual(ev_healed.rule_name, "CORE_HEALTHY_HOLD")
+        self.assertFalse(ev_healed.thesis_decision.is_retriggered)
+
+    def test_trader_plus_momentum_order_formatting_and_md_dollar_escape(self):
+        from ui_components import escape_md_dollars
+
+        # 1. KaTeX dollar escaping helper is idempotent and prevents math-mode garbling
+        raw = "Thesis Review Needed (below 200-Day SMA ($935.87); -27.9% off 52W High ($1,141.60))"
+        esc = escape_md_dollars(raw)
+        self.assertEqual(
+            esc,
+            r"Thesis Review Needed (below 200-Day SMA (\$935.87); -27.9% off 52W High (\$1,141.60))",
+        )
+        self.assertEqual(escape_md_dollars(esc), esc)
+        self.assertEqual(escape_md_dollars(None), "")
+
+        # 2. Downside Plan with 7 shares -> 4 sh Sell bracket (OCO, GTC) + 3 sh Sell Stop (GTC)
+        tech_down = _make_tech(
+            symbol="XYZ", ema_20=161.06, sma_50=170.0, sma_50_slope_pct=-4.0,
+            sma_100=175.0, sma_200=180.0, high_52=195.0, low_10=147.92, atr_14=5.0,
+            rsi_14=42.0,
+        )
+        p1_down = evaluate_pass1_quality("XYZ", 156.37, tech_down)
+        p2_down = evaluate_pass2_technicals("XYZ", 156.37, tech_down, bucket=BUCKET_MOMENTUM)
+
+        plan_7 = evaluate_pass3_account_execution(
+            "XYZ", BUCKET_MOMENTUM, 156.37,
+            AccountPositionInput(1, "Individual *1111", TAX_TAXABLE, 7.0, 180.0, 1260.0),
+            tech_down, p1_down, p2_down,
+        )
+        self.assertEqual(plan_7.order_type, "SELL BRACKET OCO + STOP")
+        self.assertIn("Sell bracket (OCO, GTC) 4 sh: Upper Limit $161.06 / Lower Stop $142.92", plan_7.recommended_order_summary)
+        self.assertIn("+  Sell Stop (GTC) 3 sh @ $142.92", plan_7.recommended_order_summary)
+
+        # 3. Single share -> single Sell bracket (OCO, GTC) 1 sh with no second Stop order
+        plan_1 = evaluate_pass3_account_execution(
+            "XYZ", BUCKET_MOMENTUM, 156.37,
+            AccountPositionInput(2, "ROTH *3333", TAX_ROTH, 1.0, 180.0, 180.0),
+            tech_down, p1_down, p2_down,
+        )
+        self.assertEqual(plan_1.order_type, "SELL BRACKET OCO")
+        self.assertEqual(
+            plan_1.recommended_order_summary,
+            "Sell bracket (OCO, GTC) 1 sh: Upper Limit $161.06 / Lower Stop $142.92",
+        )
+
+        # 4. Fractional shares (7.5 sh) -> whole shares in OCO (4 sh), remainder (3.5 sh) in Sell Stop
+        plan_frac = evaluate_pass3_account_execution(
+            "XYZ", BUCKET_MOMENTUM, 156.37,
+            AccountPositionInput(3, "IRA *2222", TAX_DEFERRED, 7.5, 180.0, 1350.0),
+            tech_down, p1_down, p2_down,
+        )
+        self.assertEqual(plan_frac.order_type, "SELL BRACKET OCO + STOP")
+        self.assertIn("4 sh", plan_frac.recommended_order_summary)
+        self.assertIn("3.5 sh", plan_frac.recommended_order_summary)
+
+        # 5. Active Protection -> Sell Stop Loss (GTC) with exact share count
+        tech_up = _make_tech(
+            symbol="NVDA", ema_20=138.0, sma_50=130.0, sma_50_slope_pct=3.0,
+            sma_100=120.0, sma_200=110.0, high_52=145.0, low_10=133.0, atr_14=3.0,
+            macd_line=2.0, macd_signal=1.0, ret_20d_pct=8.0,
+        )
+        p1_up = evaluate_pass1_quality("NVDA", 140.0, tech_up)
+        p2_up = evaluate_pass2_technicals("NVDA", 140.0, tech_up, bucket=BUCKET_MOMENTUM)
+        plan_prot = evaluate_pass3_account_execution(
+            "NVDA", BUCKET_MOMENTUM, 140.0,
+            AccountPositionInput(4, "ROTH *3333", TAX_ROTH, 12.0, 135.0, 1620.0),
+            tech_up, p1_up, p2_up,
+        )
+        self.assertEqual(plan_prot.rule_name, "MOMENTUM_ACTIVE_PROTECTION")
+        self.assertEqual(plan_prot.order_type, "SELL STOP (GTC)")
+        self.assertIn("Sell Stop Loss (GTC) 12 sh @ $", plan_prot.recommended_order_summary)
+
+        # 6. Rocket Ride (>= +60% gain on Standard leash, 9 shares) -> includes optional 3 sh limit / 6 sh trail
+        plan_rocket = evaluate_pass3_account_execution(
+            "NVDA", BUCKET_MOMENTUM, 140.0,
+            AccountPositionInput(5, "IRA *2222", TAX_DEFERRED, 9.0, 70.0, 630.0),
+            tech_up, p1_up, p2_up,
+        )
+        self.assertEqual(plan_rocket.rule_name, "MOMENTUM_ROCKET_RIDE")
+        self.assertEqual(plan_rocket.order_type, "TRAILING STOP %")
+        self.assertIn("Sell Trailing Stop % (GTC) 9 sh", plan_rocket.recommended_order_summary)
+        self.assertIn("Limit Sell 3 sh, trail 6 sh", plan_rocket.recommended_order_summary)
 
 
 if __name__ == "__main__":

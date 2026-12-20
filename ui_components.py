@@ -7,6 +7,7 @@ Enforces Core Mandate #1 (Price & Data Integrity):
 - Every displayed price or rating is paired with an explicit Eastern Time timestamp.
 - Stale, missing, or failed quotes/ratings never display stale numbers.
 """
+import re
 from typing import Any, Optional
 
 from market_data_service import PriceQuote, format_et_timestamp
@@ -47,6 +48,13 @@ def render_sidebar(current_user: Any) -> None:
                 st.success("🔑 Admin")
         else:
             st.warning("Running in development mode")
+
+
+def escape_md_dollars(text: Optional[str]) -> str:
+    """Escape literal '$' signs so Streamlit Markdown never triggers KaTeX math mode."""
+    if not text:
+        return ""
+    return re.sub(r"(?<!\\)\$", r"\\$", str(text))
 
 
 def format_price_cell(quote: Optional[PriceQuote]) -> str:
@@ -186,6 +194,7 @@ def render_quant_rating_breakdown(rating: Optional[QuantRatingResult]) -> None:
 
 __all__ = [
     "render_sidebar",
+    "escape_md_dollars",
     "format_et_timestamp",
     "format_price_cell",
     "format_market_value_cell",

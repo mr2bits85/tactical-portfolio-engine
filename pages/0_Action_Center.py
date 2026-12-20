@@ -58,7 +58,7 @@ from tqqq_service import (
     TIER_BULLISH,
     TqqqManagerService,
 )
-from ui_components import format_et_timestamp, render_sidebar
+from ui_components import escape_md_dollars, format_et_timestamp, render_sidebar
 
 st.set_page_config(
     page_title="Tactical Portfolio Engine - Action Center",
@@ -307,7 +307,7 @@ if not current_user or not isinstance(current_user, dict) or not current_user.ge
 
 ac_flash = st.session_state.pop("action_center_flash", None)
 if ac_flash:
-    st.success(ac_flash)
+    st.success(escape_md_dollars(ac_flash))
 
 session = SessionLocal()
 
@@ -681,6 +681,7 @@ try:
                     {
                         "symbol": sym,
                         "priority": eff_prio,
+                        "rule_name": eff_rule,
                         "badge": eff_badge,
                         "summary": eff_summary,
                         "plan": eff_plan,
@@ -808,6 +809,7 @@ try:
                     ]
                 )
                 st.markdown(row_html, unsafe_allow_html=True)
+                is_thesis_rev = item.get("rule_name") == "CORE_THESIS_REVIEW"
                 bc1, bc2, bc3, _bsp = st.columns([1.4, 1.3, 1.1, 2.2])
                 with bc1:
                     if st.button("➕ Add to Gameplan", key=f"ac_core_gp_{sym}", use_container_width=True):
@@ -819,14 +821,30 @@ try:
                         st.session_state["action_center_flash"] = f"✅ Added **{sym}** action to Gameplan."
                         st.rerun()
                 with bc2:
-                    if st.button("🏛️ Decide in Portfolio", key=f"ac_core_port_{sym}", use_container_width=True):
-                        st.session_state["portfolio_active_tab"] = "CORE"
-                        st.switch_page("pages/1_Portfolio.py")
+                    if is_thesis_rev:
+                        if st.button(
+                            "🔍 Thesis Review",
+                            type="primary",
+                            key=f"ac_core_review_{sym}",
+                            use_container_width=True,
+                        ):
+                            st.session_state["selected_detail_symbol"] = sym
+                            st.query_params["symbol"] = sym
+                            st.switch_page("pages/6_Stock_Detail.py")
+                    else:
+                        if st.button("🏛️ Open in Core", key=f"ac_core_port_{sym}", use_container_width=True):
+                            st.session_state["portfolio_active_tab"] = "CORE"
+                            st.switch_page("pages/1_Portfolio.py")
                 with bc3:
-                    if st.button("🔎 Details", key=f"ac_core_det_{sym}", use_container_width=True):
-                        st.session_state["selected_detail_symbol"] = sym
-                        st.query_params["symbol"] = sym
-                        st.switch_page("pages/6_Stock_Detail.py")
+                    if is_thesis_rev:
+                        if st.button("🏛️ Open Core", key=f"ac_core_port_{sym}", use_container_width=True):
+                            st.session_state["portfolio_active_tab"] = "CORE"
+                            st.switch_page("pages/1_Portfolio.py")
+                    else:
+                        if st.button("🔎 Details", key=f"ac_core_det_{sym}", use_container_width=True):
+                            st.session_state["selected_detail_symbol"] = sym
+                            st.query_params["symbol"] = sym
+                            st.switch_page("pages/6_Stock_Detail.py")
 
         # Render Momentum Pending Broker Orders Queue
         st.markdown(f"#### 🚀 Momentum — Pending Broker Orders & Alerts ({len(mom_queue)})")
