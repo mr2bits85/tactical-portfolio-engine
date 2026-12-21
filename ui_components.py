@@ -53,6 +53,7 @@ def render_sidebar(current_user: Any) -> None:
         st.page_link("pages/4_Discovery.py", label="Discovery", icon="🔍")
         st.page_link("pages/6_Stock_Detail.py", label="Stock Detail", icon="📋")
         st.page_link("pages/5_Settings.py", label="Settings", icon="⚙️")
+        st.page_link("pages/8_Guide_Wiki.py", label="Guide & Wiki", icon="📖")
 
         st.markdown("---")
         if current_user:
@@ -66,6 +67,35 @@ def render_sidebar(current_user: Any) -> None:
                 st.success("🔑 Admin")
         else:
             st.warning("Running in development mode")
+
+
+def render_wiki_link_button(
+    topic: str,
+    label: str = "📖 Guide",
+    key: Optional[str] = None,
+    help_text: Optional[str] = None,
+    use_container_width: bool = True,
+) -> None:
+    """
+    Render a compact contextual button that jumps directly to a specific topic
+    in the in-app Guide & Wiki (`pages/8_Guide_Wiki.py`).
+    """
+    if st is None:
+        raise RuntimeError("Streamlit is required to call render_wiki_link_button.")
+
+    btn_key = key or f"wiki_jump_{topic}"
+    tooltip = help_text or "Open the Guide & Wiki directly to this page's formulas, terms, and worked examples."
+    if st.button(
+        label,
+        key=btn_key,
+        help=tooltip,
+        use_container_width=use_container_width,
+    ):
+        st.session_state["wiki_selected_topic"] = topic
+        st.session_state["_wiki_last_qp"] = topic
+        st.session_state["_wiki_clear_search_pending"] = True
+        st.query_params["topic"] = topic
+        st.switch_page("pages/8_Guide_Wiki.py")
 
 
 def escape_md_dollars(text: Optional[str]) -> str:
@@ -787,9 +817,19 @@ def render_breadth_deep_dive(breadth_snapshot: Optional[MarketBreadthSnapshot]) 
             unsafe_allow_html=True,
         )
 
+    wiki_spacer, wiki_btn_col = st.columns([4.2, 1.3])
+    with wiki_btn_col:
+        render_wiki_link_button(
+            "market_breadth",
+            label="📖 Breadth Formulas & Examples",
+            key="breadth_deep_dive_wiki_btn",
+            help_text="Open the Guide & Wiki to Oscillator, McClellan, RVOL, and Recovery Confidence formulas & worked examples.",
+        )
+
 
 __all__ = [
     "render_sidebar",
+    "render_wiki_link_button",
     "escape_md_dollars",
     "format_et_timestamp",
     "format_price_cell",

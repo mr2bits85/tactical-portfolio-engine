@@ -45,6 +45,7 @@ from ui_components import (
     format_price_cell,
     render_price_metric,
     render_sidebar,
+    render_wiki_link_button,
 )
 
 st.set_page_config(
@@ -283,7 +284,7 @@ current_user = get_current_user()
 render_sidebar(current_user)
 
 # Header & Refresh Controls
-hdr_col, btn_col = st.columns([4, 1])
+hdr_col, btn_col, guide_col = st.columns([3.8, 1.05, 0.85])
 with hdr_col:
     st.title("📊 TQQQ Manager")
     st.caption(
@@ -299,6 +300,9 @@ with btn_col:
         use_container_width=True,
         key="tqqq_refresh_data",
     )
+with guide_col:
+    st.write("")
+    render_wiki_link_button("tqqq", key="tqqq_wiki_btn")
 
 session = SessionLocal()
 try:

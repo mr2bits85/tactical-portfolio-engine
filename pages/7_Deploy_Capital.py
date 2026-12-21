@@ -88,6 +88,7 @@ from ui_components import (
     format_price_cell,
     render_deploy_breadth_banner,
     render_sidebar,
+    render_wiki_link_button,
 )
 
 SOURCE_WATCHLIST_CUSTOM = "Watchlist (Custom)"
@@ -592,7 +593,7 @@ load_css()
 current_user = get_current_user()
 render_sidebar(current_user)
 
-hdr_col, ref_col, disc_col = st.columns([3.5, 1.0, 1.0])
+hdr_col, ref_col, disc_col, guide_col = st.columns([3.2, 1.0, 0.95, 0.85])
 with hdr_col:
     st.title("💰 Deploy Capital & Watchlist")
     st.caption(
@@ -611,6 +612,9 @@ with ref_col:
 with disc_col:
     st.write("")
     st.page_link("pages/4_Discovery.py", label="🔍 Discovery", use_container_width=True)
+with guide_col:
+    st.write("")
+    render_wiki_link_button("deploy_capital", key="deploy_capital_wiki_btn")
 
 if not current_user or not isinstance(current_user, dict) or not current_user.get("email"):
     st.error("Unable to identify the current user. Set DEV_USER_EMAIL in .streamlit/secrets.toml for local testing.")

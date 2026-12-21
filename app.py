@@ -92,6 +92,7 @@ from ui_components import (
     render_market_regime_strip,
     render_price_metric,
     render_sidebar,
+    render_wiki_link_button,
 )
 
 # Page configuration
@@ -206,7 +207,7 @@ current_user = get_current_user()
 render_sidebar(current_user)
 
 # Top Title & Refresh Bar
-hdr_c1, hdr_c2 = st.columns([4.2, 1.1])
+hdr_c1, hdr_c2, hdr_c3 = st.columns([4.0, 1.05, 0.85])
 with hdr_c1:
     st.title("🏠 Tactical Portfolio Engine")
     st.caption(
@@ -221,6 +222,9 @@ with hdr_c2:
         use_container_width=True,
         key="dashboard_refresh_prices",
     )
+with hdr_c3:
+    st.write("")
+    render_wiki_link_button("overview", key="dashboard_wiki_btn")
 
 session = SessionLocal()
 try:

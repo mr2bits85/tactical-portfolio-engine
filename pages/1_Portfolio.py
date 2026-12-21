@@ -104,6 +104,7 @@ from ui_components import (
     render_breadth_scan_button,
     render_market_regime_strip,
     render_sidebar,
+    render_wiki_link_button,
 )
 
 st.set_page_config(
@@ -869,9 +870,9 @@ current_user = get_current_user()
 render_sidebar(current_user)
 
 # Header
-title_col, btn_col1, btn_col2 = st.columns([3.2, 1, 1])
+title_col, btn_col1, btn_col2, btn_col3 = st.columns([3.0, 1.0, 0.95, 0.85])
 with title_col:
-    st.title("📊 Portfolio Holdings")
+    st.title("📈 Portfolio Holdings")
     st.caption(
         f"Segment holdings into **Core** (long leash), **Momentum** (conviction-scaled leash), or **Do Not Trade** (wheel / untouchable holds). "
         f"Live prices expire after {DEFAULT_MAX_AGE_MINUTES} min; Quant Ratings expire after {QUANT_RATING_MAX_AGE_DAYS} days (both fail closed). "
@@ -888,6 +889,9 @@ with btn_col1:
 with btn_col2:
     st.write("")
     st.page_link("pages/2_Uploads.py", label="📤 Uploads", use_container_width=True)
+with btn_col3:
+    st.write("")
+    render_wiki_link_button("portfolio", key="portfolio_wiki_btn")
 
 if not current_user or not isinstance(current_user, dict) or not current_user.get("email"):
     st.error("Unable to identify the current user. Set DEV_USER_EMAIL in .streamlit/secrets.toml for local testing.")

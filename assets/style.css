@@ -1404,11 +1404,146 @@ h1, h2, h3 {
     color: #475569;
 }
 
+/* Guide & Wiki Reference Hub (Part 3C) */
+.wiki-topic-header {
+    background: linear-gradient(135deg, #f8fafc 0%, #eff6ff 100%);
+    border: 1px solid #dbeafe;
+    border-radius: 0.65rem;
+    padding: 0.9rem 1.15rem;
+    margin-bottom: 0.9rem;
+}
+
+.wiki-topic-title {
+    font-size: 1.32rem;
+    font-weight: 700;
+    color: #0f172a;
+    margin: 0 0 0.2rem 0;
+}
+
+.wiki-topic-subtitle {
+    font-size: 0.9rem;
+    color: #475569;
+    margin: 0;
+}
+
+.wiki-entry-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    margin-bottom: 0.45rem;
+}
+
+.wiki-entry-title {
+    font-size: 1.08rem;
+    font-weight: 700;
+    color: #0f172a;
+    margin: 0;
+}
+
+.wiki-topic-pill {
+    display: inline-block;
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: #1d4ed8;
+    background-color: #dbeafe;
+    border: 1px solid #bfdbfe;
+    border-radius: 9999px;
+    padding: 0.14rem 0.55rem;
+    white-space: nowrap;
+}
+
+.wiki-summary-box {
+    background-color: #f8fafc;
+    border-left: 3px solid #3b82f6;
+    border-radius: 0.35rem;
+    padding: 0.55rem 0.8rem;
+    margin-bottom: 0.7rem;
+    color: #1e293b;
+    font-size: 0.92rem;
+    line-height: 1.48;
+}
+
+.wiki-example-box {
+    background-color: #f0fdf4;
+    border: 1px solid #bbf7d0;
+    border-left: 4px solid #16a34a;
+    border-radius: 0.45rem;
+    padding: 0.65rem 0.85rem;
+    margin-top: 0.65rem;
+    color: #14532d;
+    font-size: 0.88rem;
+    line-height: 1.5;
+}
+
+.wiki-example-label {
+    font-size: 0.74rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #15803d;
+    margin-bottom: 0.25rem;
+}
+
+.wiki-tag-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+    margin-top: 0.65rem;
+}
+
+.wiki-tag-pill {
+    font-size: 0.71rem;
+    font-weight: 500;
+    color: #475569;
+    background-color: #f1f5f9;
+    border: 1px solid #e2e8f0;
+    border-radius: 9999px;
+    padding: 0.1rem 0.48rem;
+}
+
+.wiki-glossary-row {
+    display: grid;
+    grid-template-columns: 235px 125px 1fr;
+    align-items: start;
+    gap: 0.75rem;
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 0.45rem;
+    padding: 0.6rem 0.85rem;
+    margin-bottom: 0.4rem;
+    font-size: 0.88rem;
+    line-height: 1.45;
+}
+
+.wiki-glossary-term {
+    font-weight: 700;
+    color: #0f172a;
+}
+
+.wiki-glossary-cat {
+    font-size: 0.73rem;
+    font-weight: 600;
+    color: #334155;
+    background-color: #f1f5f9;
+    border: 1px solid #e2e8f0;
+    border-radius: 9999px;
+    padding: 0.12rem 0.5rem;
+    text-align: center;
+    white-space: nowrap;
+}
+
+.wiki-glossary-def {
+    color: #334155;
+}
+
 @media (max-width: 900px) {
     .regime-strip,
     .zone-strip,
     .action-plan-grid,
-    .recovery-check-row {
+    .recovery-check-row,
+    .wiki-glossary-row {
         grid-template-columns: 1fr;
     }
 }

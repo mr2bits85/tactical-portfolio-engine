@@ -61,7 +61,12 @@ from tqqq_service import (
     TIER_BULLISH,
     TqqqManagerService,
 )
-from ui_components import escape_md_dollars, format_et_timestamp, render_sidebar
+from ui_components import (
+    escape_md_dollars,
+    format_et_timestamp,
+    render_sidebar,
+    render_wiki_link_button,
+)
 
 st.set_page_config(
     page_title="Tactical Portfolio Engine - Action Center",
@@ -165,7 +170,7 @@ load_css()
 current_user = get_current_user()
 render_sidebar(current_user)
 
-hdr_col, refresh_col, port_col = st.columns([3.2, 1.1, 1.1])
+hdr_col, refresh_col, port_col, guide_col = st.columns([3.0, 1.05, 1.0, 0.85])
 with hdr_col:
     st.title("🎯 Action Center")
     st.caption(
@@ -182,6 +187,9 @@ with refresh_col:
 with port_col:
     st.write("")
     st.page_link("pages/1_Portfolio.py", label="📈 Portfolio", use_container_width=True)
+with guide_col:
+    st.write("")
+    render_wiki_link_button("zones_stops", key="action_center_wiki_btn")
 
 if not current_user or not isinstance(current_user, dict) or not current_user.get("email"):
     st.error("Unable to identify the current user. Set DEV_USER_EMAIL in .streamlit/secrets.toml for local testing.")

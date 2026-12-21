@@ -51,7 +51,12 @@ from security_guardrails import (
     SecurityGuardrailService,
     classify_security,
 )
-from ui_components import escape_md_dollars, format_et_timestamp, render_sidebar
+from ui_components import (
+    escape_md_dollars,
+    format_et_timestamp,
+    render_sidebar,
+    render_wiki_link_button,
+)
 
 st.set_page_config(
     page_title="Tactical Portfolio Engine - Discovery",
@@ -107,12 +112,17 @@ load_css()
 current_user = get_current_user()
 render_sidebar(current_user)
 
-st.title("🔍 Discovery & Opportunity Screener")
-st.caption(
-    f"Screen fresh (< {QUANT_RATING_MAX_AGE_DAYS}d) Seeking Alpha Stocks & ETFs with "
-    "3-Tier Tax-Trap & Security Guardrails, automatic batched Recent Prices (live intraday or last market close), "
-    "and optional capped Top-15 Wall Street Analyst enrichment."
-)
+hdr_col, guide_col = st.columns([4.6, 0.85])
+with hdr_col:
+    st.title("🔍 Discovery & Opportunity Screener")
+    st.caption(
+        f"Screen fresh (< {QUANT_RATING_MAX_AGE_DAYS}d) Seeking Alpha Stocks & ETFs with "
+        "3-Tier Tax-Trap & Security Guardrails, automatic batched Recent Prices (live intraday or last market close), "
+        "and optional capped Top-15 Wall Street Analyst enrichment."
+    )
+with guide_col:
+    st.write("")
+    render_wiki_link_button("guardrails", key="discovery_wiki_btn")
 
 session = SessionLocal()
 try:

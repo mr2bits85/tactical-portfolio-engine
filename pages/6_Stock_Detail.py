@@ -67,6 +67,7 @@ from ui_components import (
     render_price_metric,
     render_quant_rating_breakdown,
     render_sidebar,
+    render_wiki_link_button,
 )
 
 st.set_page_config(
@@ -284,7 +285,9 @@ try:
 
     # Top Navigation, Symbol Search & External Seeking Alpha Link
     sa_url_sym = initial_sym.replace("/", ".").replace("-", ".")
-    top_c1, top_c2, top_c3, top_c4, top_c5, top_c6 = st.columns([2.2, 1.15, 0.75, 0.85, 1.15, 1.05])
+    top_c1, top_c2, top_c3, top_c4, top_c5, top_c6, top_c7 = st.columns(
+        [2.1, 1.05, 0.72, 0.85, 1.15, 0.95, 0.78]
+    )
     with top_c1:
         st.title(f"📋 Stock Detail: {initial_sym}")
         st.caption(
@@ -325,6 +328,9 @@ try:
     with top_c6:
         st.write("")
         st.page_link("pages/1_Portfolio.py", label="← Portfolio", use_container_width=True)
+    with top_c7:
+        st.write("")
+        render_wiki_link_button("portfolio", key="stock_detail_wiki_btn")
 
     symbol = initial_sym
     st.session_state["selected_detail_symbol"] = symbol

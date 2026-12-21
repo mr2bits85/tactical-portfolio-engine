@@ -33,7 +33,7 @@ from quant_ratings_service import (
     QuantRatingsService,
     parse_seeking_alpha_xlsx,
 )
-from ui_components import format_et_timestamp, render_sidebar
+from ui_components import format_et_timestamp, render_sidebar, render_wiki_link_button
 
 st.set_page_config(
     page_title="Tactical Portfolio Engine - Uploads",
@@ -77,10 +77,15 @@ load_css()
 current_user = get_current_user()
 render_sidebar(current_user)
 
-st.title("📤 Data Uploads")
-st.caption(
-    "Upload your personal Fidelity Trader Plus CSV holdings or refresh global Seeking Alpha Quant Ratings."
-)
+hdr_col, guide_col = st.columns([4.6, 0.85])
+with hdr_col:
+    st.title("📤 Data Uploads")
+    st.caption(
+        "Upload your personal Fidelity Trader Plus CSV holdings or refresh global Seeking Alpha Quant Ratings."
+    )
+with guide_col:
+    st.write("")
+    render_wiki_link_button("data_freshness", key="uploads_wiki_btn")
 
 if not current_user or not isinstance(current_user, dict) or not current_user.get("email"):
     st.error("Unable to identify the current user. Set DEV_USER_EMAIL in .streamlit/secrets.toml for local testing.")

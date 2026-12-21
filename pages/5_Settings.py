@@ -17,7 +17,7 @@ from database import SessionLocal
 from market_data_service import MarketDataService
 from models import BrokerageAccounts, PortfolioSnapshots, TickerMappings
 from security_guardrails import FLAG_METADATA, SecurityGuardrailService
-from ui_components import render_sidebar
+from ui_components import render_sidebar, render_wiki_link_button
 
 st.set_page_config(
     page_title="Tactical Portfolio Engine - Settings",
@@ -49,8 +49,13 @@ load_css()
 current_user = get_current_user()
 render_sidebar(current_user)
 
-st.title("⚙️ Settings")
-st.caption("Admin Controls, Unmapped Ticker Diagnostics & Global Symbol Mappings")
+hdr_col, guide_col = st.columns([4.6, 0.85])
+with hdr_col:
+    st.title("⚙️ Settings")
+    st.caption("Admin Controls, Unmapped Ticker Diagnostics & Global Symbol Mappings")
+with guide_col:
+    st.write("")
+    render_wiki_link_button("data_freshness", key="settings_wiki_btn")
 
 is_admin = current_user and isinstance(current_user, dict) and current_user.get("role") == "admin"
 
