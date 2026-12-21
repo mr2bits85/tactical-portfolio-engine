@@ -58,6 +58,7 @@ from security_guardrails import (
     SecurityGuardrailService,
     classify_security,
 )
+from session_cache import get_cached_market_regime
 from ui_components import (
     escape_md_dollars,
     format_et_timestamp,
@@ -70,7 +71,7 @@ from ui_components import (
 
 st.set_page_config(
     page_title="Tactical Portfolio Engine - Stock Detail",
-    page_icon="🔎",
+    page_icon="📋",
     layout="wide",
 )
 
@@ -132,84 +133,6 @@ def _grade_pill_html(label: str, grade: Optional[str]) -> str:
         "F": "grade-f",
     }.get(letter, "grade-c")
     return f'<span class="grade-pill {cls}">{html.escape(label)}: <strong>{html.escape(grade)}</strong></span>'
-
-
-def _get_cached_market_regime(
-    market_service: MarketDataService,
-    force_refresh: bool,
-    sector_etfs: Optional[List[str]] = None,
-) -> MarketRegimeSnapshot:
-    """Reuse daily SPY/IWM/^VIX + SPDR Sector ETF Market Regime snapshot shared with Portfolio."""
-    today_et = datetime.now(timezone.utc).astimezone(EASTERN_TZ).strftime("%Y-%m-%d")
-    requested_etfs = sorted({(e or "").strip().upper() for e in (sector_etfs or []) if e and str(e).strip()})
-    cache_key = "market_regime_cache_v1"
-    cached = st.session_state.get(cache_key)
-
-    if cached is not None and not force_refresh and cached.get("date") == today_et:
-        cached_etfs = set(cached.get("sector_etfs") or set())
-        missing_etfs = [e for e in requested_etfs if e not in cached_etfs]
-        if not missing_etfs:
-            return cached["regime"]
-        raw_dfs = dict(cached.get("raw_dfs") or {})
-        if raw_dfs:
-            extra_res = market_service.get_historical_data_batch(
-                missing_etfs,
-                period="3mo",
-                interval="1d",
-                broker_name=None,
-            )
-            for etf in missing_etfs:
-                r = extra_res.get(etf)
-                if r and r.is_available:
-                    raw_dfs[etf] = r.data
-            all_etfs = cached_etfs | set(missing_etfs)
-            sector_dfs = {e: raw_dfs[e] for e in all_etfs if e in raw_dfs}
-            regime = compute_market_regime(
-                spy_df=raw_dfs.get("SPY"),
-                iwm_df=raw_dfs.get("IWM"),
-                vix_df=raw_dfs.get("^VIX"),
-                fetched_at=cached.get("fetched_at"),
-                sector_dfs=sector_dfs,
-            )
-            st.session_state[cache_key] = {
-                "date": today_et,
-                "regime": regime,
-                "sector_etfs": all_etfs,
-                "raw_dfs": raw_dfs,
-                "fetched_at": cached.get("fetched_at"),
-            }
-            return regime
-
-    symbols_to_fetch = ["SPY", "IWM", "^VIX"] + [e for e in requested_etfs if e not in ("SPY", "IWM", "^VIX")]
-    batch_res = market_service.get_historical_data_batch(
-        symbols_to_fetch,
-        period="2y",
-        interval="1d",
-        broker_name=None,
-    )
-    raw_dfs = {
-        sym: res.data
-        for sym, res in batch_res.items()
-        if res is not None and res.is_available and res.data is not None
-    }
-    spy_res = batch_res.get("SPY")
-    fetched_at = spy_res.fetched_at if spy_res else None
-    sector_dfs = {e: raw_dfs[e] for e in requested_etfs if e in raw_dfs}
-    regime = compute_market_regime(
-        spy_df=raw_dfs.get("SPY"),
-        iwm_df=raw_dfs.get("IWM"),
-        vix_df=raw_dfs.get("^VIX"),
-        fetched_at=fetched_at,
-        sector_dfs=sector_dfs,
-    )
-    st.session_state[cache_key] = {
-        "date": today_et,
-        "regime": regime,
-        "sector_etfs": set(requested_etfs),
-        "raw_dfs": raw_dfs,
-        "fetched_at": fetched_at,
-    }
-    return regime
 
 
 def _build_stock_price_ma_chart(
@@ -363,7 +286,7 @@ try:
     sa_url_sym = initial_sym.replace("/", ".").replace("-", ".")
     top_c1, top_c2, top_c3, top_c4, top_c5, top_c6 = st.columns([2.2, 1.15, 0.75, 0.85, 1.15, 1.05])
     with top_c1:
-        st.title(f"🔎 Stock Detail: {initial_sym}")
+        st.title(f"📋 Stock Detail: {initial_sym}")
         st.caption(
             f"Live prices expire after {DEFAULT_MAX_AGE_MINUTES} min; Quant Ratings expire after {QUANT_RATING_MAX_AGE_DAYS} days (both fail closed)."
         )
@@ -522,7 +445,7 @@ try:
         sector=fund_snap.sector if (fund_snap and fund_snap.is_available) else None,
         sector_industry=eff_ind,
     )
-    market_regime = _get_cached_market_regime(
+    market_regime = get_cached_market_regime(
         market_service,
         force_refresh=force_refresh,
         sector_etfs=[stock_sector_etf] if stock_sector_etf else None,
@@ -896,19 +819,19 @@ try:
             an_txt = f"{pass1.analyst_consensus_score:.2f} / 5.0" if pass1.analyst_consensus_score is not None else "—"
             fac_txt = f"{pass1.factor_health_score:.2f} / 5.0" if pass1.factor_health_score is not None else "—"
             st.write(
-                f"**Composite Quality Score:** `{comp_txt}` · "
-                f"**Analyst Consensus:** `{an_txt}` · "
-                f"**Factor Health:** `{fac_txt}`"
+                f"**Composite Quality Score:** {comp_txt} · "
+                f"**Analyst Consensus:** {an_txt} · "
+                f"**Factor Health:** {fac_txt}"
             )
             rs20_txt = f"{pass1.rs_20d_pct:+.2f}%" if pass1.rs_20d_pct is not None else "—"
             rs60_txt = f"{pass1.rs_60d_pct:+.2f}%" if pass1.rs_60d_pct is not None else "—"
             if pass1.sector_etf and pass1.rs_sector_20d_pct is not None:
                 st.write(
-                    f"**Relative Strength (20d / 60d vs SPY):** `{rs20_txt}` / `{rs60_txt}` · "
-                    f"**vs {pass1.sector_etf}:** `{pass1.rs_sector_20d_pct:+.2f}%` ({pass1.rs_sector_label})"
+                    f"**Relative Strength (20d / 60d vs SPY):** {rs20_txt} / {rs60_txt} · "
+                    f"**vs {pass1.sector_etf}:** {pass1.rs_sector_20d_pct:+.2f}% ({pass1.rs_sector_label})"
                 )
             else:
-                st.write(f"**Relative Strength vs. SPY (20d / 60d):** `{rs20_txt}` / `{rs60_txt}`")
+                st.write(f"**Relative Strength vs. SPY (20d / 60d):** {rs20_txt} / {rs60_txt}")
             st.write(f"**My Conviction ({CONVICTION_MAX_AGE_DAYS}d expiry):** {pass1.conviction.label}")
             if pass1.reasons:
                 st.write(escape_md_dollars(f"**Key Signals:** {'; '.join(pass1.reasons)}"))
@@ -1184,7 +1107,7 @@ try:
     # ==========================================================
     st.markdown("---")
     st.subheader(f"📝 Personal Notes for {symbol}")
-    st.caption("Private to your user account — saved in Cloud SQL (`user_ticker_settings.notes`).")
+    st.caption("Private to your user account.")
 
     existing_notes = strategy_service.get_user_ticker_notes(current_user_id, symbol)
     with st.form(f"stock_notes_form_{symbol}", clear_on_submit=False):

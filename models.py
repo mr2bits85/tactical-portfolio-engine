@@ -138,7 +138,7 @@ class OptionInstruments(Base):
     cash_deliverable: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     strike: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     expiration: Mapped[Optional[datetime.date]] = mapped_column(Date, nullable=True)
-    option_type: Mapped[Optional[String]] = mapped_column(String(10), nullable=True)
+    option_type: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
     delta: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     gamma: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     theta: Mapped[Optional[float]] = mapped_column(Float, nullable=True)

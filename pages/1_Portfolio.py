@@ -1,14 +1,17 @@
 """
-Tactical Portfolio Engine - Portfolio Holdings & Strategy Center (Phase 4 Complete)
-4-Tab Architecture:
-1. All Holdings: Auto-hiding card-based Unassigned Bucket Inbox (Symbol + Name + Core/Momentum selector)
-   and full account-level holdings table.
-2. Core (Action Cards): Long-leash compounders with pastel Quant badges, Buy/Trim/Review Zones,
-   CSV Earnings Date, Health Score placeholder, and persistent Reviewed/Hide tracking.
-3. Momentum (Action Cards): Shorter-leash active holdings with ATR-floored scaled trailing stops,
-   present-tense downside plans, pastel Quant badges, and persistent "Order placed at broker" checkboxes
-   that automatically resurface when rules/triggers shift.
-4. Options: Dedicated Options holdings with upload-time valuation disclaimer.
+Tactical Portfolio Engine - Portfolio Holdings & Strategy Center
+5-Tab Architecture:
+1. All Holdings: Auto-hiding card-based Unassigned Bucket Inbox, bulk bucket/conviction
+   management, and full account-level holdings table.
+2. Core (Action Cards): Long-leash compounders with 3-Pass Multi-Signal Quality Score,
+   pastel Quant & RS badges, Buy/Trim/Guardrail Zones, Thesis Review workflow, CSV
+   Earnings Date, and persistent Reviewed/Alert tracking.
+3. Momentum (Action Cards): Conviction-scaled shorter-leash holdings with ATR-floored
+   trailing stops, per-account Pass 3 execution plans, and persistent "Order placed at
+   broker" tracking that resurfaces when rules or triggers shift.
+4. Do Not Trade: Quiet Wheel Strategy / multi-year untouchable holds with zero stops,
+   zero trade triggers, and exclusion from Action Center & daily OHLCV fetches.
+5. Options: Dedicated Options holdings with upload-time valuation disclaimer.
 """
 from datetime import datetime, timezone
 import html
@@ -90,6 +93,7 @@ from security_guardrails import (
     SecurityGuardrailService,
     classify_security,
 )
+from session_cache import get_cached_market_regime, get_cached_technicals
 from ui_components import (
     escape_md_dollars,
     format_et_timestamp,
@@ -211,88 +215,6 @@ def _aggregate_equity_positions(equity_rows: List[Any]) -> Dict[str, Dict[str, A
     return agg
 
 
-def _get_cached_market_regime(
-    market_service: MarketDataService,
-    force_refresh: bool,
-    sector_etfs: Optional[List[str]] = None,
-) -> MarketRegimeSnapshot:
-    """
-    Fetch lightweight macro benchmarks (SPY, IWM, ^VIX) plus needed SPDR Sector ETFs
-    once per Eastern day in session state for the Market Regime strip and Relative Strength.
-    """
-    today_et = datetime.now(timezone.utc).astimezone(EASTERN_TZ).strftime("%Y-%m-%d")
-    requested_etfs = sorted({(e or "").strip().upper() for e in (sector_etfs or []) if e and str(e).strip()})
-    cache_key = "market_regime_cache_v1"
-    cached = st.session_state.get(cache_key)
-
-    if cached is not None and not force_refresh and cached.get("date") == today_et:
-        cached_etfs = set(cached.get("sector_etfs") or set())
-        missing_etfs = [e for e in requested_etfs if e not in cached_etfs]
-        if not missing_etfs:
-            return cached["regime"]
-        raw_dfs = dict(cached.get("raw_dfs") or {})
-        if raw_dfs:
-            extra_res = market_service.get_historical_data_batch(
-                missing_etfs,
-                period="3mo",
-                interval="1d",
-                broker_name=None,
-            )
-            for etf in missing_etfs:
-                r = extra_res.get(etf)
-                if r and r.is_available:
-                    raw_dfs[etf] = r.data
-            all_etfs = cached_etfs | set(missing_etfs)
-            sector_dfs = {e: raw_dfs[e] for e in all_etfs if e in raw_dfs}
-            regime = compute_market_regime(
-                spy_df=raw_dfs.get("SPY"),
-                iwm_df=raw_dfs.get("IWM"),
-                vix_df=raw_dfs.get("^VIX"),
-                fetched_at=cached.get("fetched_at"),
-                sector_dfs=sector_dfs,
-            )
-            st.session_state[cache_key] = {
-                "date": today_et,
-                "regime": regime,
-                "sector_etfs": all_etfs,
-                "raw_dfs": raw_dfs,
-                "fetched_at": cached.get("fetched_at"),
-            }
-            return regime
-
-    benchmarks = ["SPY", "IWM", "^VIX"] + [e for e in requested_etfs if e not in ("SPY", "IWM", "^VIX")]
-    batch_res = market_service.get_historical_data_batch(
-        benchmarks,
-        period="2y",
-        interval="1d",
-        broker_name=None,
-    )
-    raw_dfs = {
-        sym: res.data
-        for sym, res in batch_res.items()
-        if res is not None and res.is_available and res.data is not None
-    }
-    spy_res = batch_res.get("SPY")
-    fetched_at = spy_res.fetched_at if spy_res else None
-    sector_dfs = {e: raw_dfs[e] for e in requested_etfs if e in raw_dfs}
-
-    regime = compute_market_regime(
-        spy_df=raw_dfs.get("SPY"),
-        iwm_df=raw_dfs.get("IWM"),
-        vix_df=raw_dfs.get("^VIX"),
-        fetched_at=fetched_at,
-        sector_dfs=sector_dfs,
-    )
-    st.session_state[cache_key] = {
-        "date": today_et,
-        "regime": regime,
-        "sector_etfs": set(requested_etfs),
-        "raw_dfs": raw_dfs,
-        "fetched_at": fetched_at,
-    }
-    return regime
-
-
 def _format_tax_label(tax_treatment: Optional[str]) -> str:
     mapping = {
         "ROTH": "Roth",
@@ -347,53 +269,6 @@ def _build_pass_badges_html(pass1: Pass1QualityResult, pass2: Pass2TechnicalResu
         badges.append('<span class="action-badge changed">Conviction Expired</span>')
 
     return "".join(badges)
-
-
-def _get_cached_technicals(
-    market_service: MarketDataService,
-    symbols: List[str],
-    live_quotes: Dict[str, PriceQuote],
-    force_refresh: bool,
-) -> Dict[str, StockTechnicals]:
-    """
-    Fetch 2-year daily OHLCV in one batch for any uncached symbols in this session
-    (keyed by Eastern date), computing StockTechnicals. Re-fetches all on Refresh.
-    """
-    if not symbols:
-        return {}
-    today_et = datetime.now(timezone.utc).astimezone(EASTERN_TZ).strftime("%Y-%m-%d")
-    cache_key = "portfolio_hist_cache_v1"
-    if cache_key not in st.session_state or force_refresh:
-        st.session_state[cache_key] = {"date": today_et, "hist": {}}
-    elif st.session_state[cache_key].get("date") != today_et:
-        st.session_state[cache_key] = {"date": today_et, "hist": {}}
-
-    hist_cache: Dict[str, Any] = st.session_state[cache_key]["hist"]
-    missing = [s for s in symbols if s not in hist_cache]
-
-    if missing:
-        with st.spinner(f"Loading 2-year daily indicators for {len(missing)} symbol(s)..."):
-            batch_res = market_service.get_historical_data_batch(
-                missing,
-                period="2y",
-                interval="1d",
-                broker_name="Fidelity",
-            )
-            for sym, res in batch_res.items():
-                hist_cache[sym] = res
-
-    technicals: Dict[str, StockTechnicals] = {}
-    for sym in symbols:
-        h_res = hist_cache.get(sym)
-        quote = live_quotes.get(sym)
-        live_p = quote.price if (quote is not None and quote.is_available) else None
-        technicals[sym] = compute_stock_technicals(
-            symbol=sym,
-            ohlcv_df=h_res.data if (h_res is not None and h_res.is_available) else None,
-            fetched_at=h_res.fetched_at if h_res is not None else None,
-            live_price=live_p,
-        )
-    return technicals
 
 
 def _compute_pl_display(
@@ -1168,7 +1043,7 @@ try:
         if etf and etf not in needed_sector_etfs:
             needed_sector_etfs.append(etf)
 
-    market_regime = _get_cached_market_regime(
+    market_regime = get_cached_market_regime(
         market_service,
         force_refresh=force_refresh_all,
         sector_etfs=needed_sector_etfs,
@@ -1316,11 +1191,12 @@ try:
                     )
                 st.rerun()
 
-    all_technicals = _get_cached_technicals(
+    all_technicals = get_cached_technicals(
         market_service=market_service,
         symbols=assigned_symbols,
         live_quotes=live_quotes,
         force_refresh=force_refresh_all,
+        show_spinner=True,
     )
 
     # Stateful Tab Navigation (preserves active tab across reruns & button clicks!)

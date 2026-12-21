@@ -5,14 +5,6 @@ from sqlalchemy.orm import sessionmaker
 from dotenv import load_dotenv
 from models import Base, Users
 
-# Assuming get_secret is imported from a utility file somewhere.
-# If it is in app.py, you may need to move it to a utils.py file or adapt this block.
-try:
-    from utils import get_secret  # Adjust this import based on your project structure
-except ImportError:
-    def get_secret(secret_name):
-        return None
-
 # Try to import streamlit for secrets access
 try:
     import streamlit as st
@@ -32,21 +24,13 @@ def _safe_st_secret(key: str):
 
 
 def get_database_url():
-    # 1. Try Secret Manager
-    try:
-        url = get_secret("TACTICAL_DATABASE_URL")
-        if url:
-            return url
-    except Exception:
-        pass
-
-    # 2. Try Environment variables / .env
+    # 1. Environment variable (Cloud Run Secret Manager-mounted TACTICAL_DATABASE_URL, or local .env)
     load_dotenv()
     url = os.getenv("TACTICAL_DATABASE_URL")
     if url:
         return url
 
-    # 3. Try Streamlit secrets (for local development with .streamlit/secrets.toml)
+    # 2. Streamlit secrets (for local development with .streamlit/secrets.toml)
     db_url_secret = _safe_st_secret("DATABASE_URL")
     if db_url_secret:
         return db_url_secret
@@ -61,7 +45,7 @@ def get_database_url():
         name = secret_parts["DB_NAME"]
         return f"postgresql://{user}:{password}@{host}:{port}/{name}"
 
-    # 4. Fallback to local development proxy
+    # 3. Fallback to local development proxy
     print("⚠️ Using hardcoded local development database URL")
     return "postgresql://postgres:password@127.0.0.1:5432/tactical_portfolio_db"
 

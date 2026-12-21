@@ -20,7 +20,7 @@ from security_guardrails import FLAG_METADATA, SecurityGuardrailService
 from ui_components import render_sidebar
 
 st.set_page_config(
-    page_title="Settings",
+    page_title="Tactical Portfolio Engine - Settings",
     page_icon="⚙️",
     layout="wide",
 )

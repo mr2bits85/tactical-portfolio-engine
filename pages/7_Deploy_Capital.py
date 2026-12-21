@@ -31,6 +31,7 @@ from auth import get_current_user, get_or_create_user_record
 from csv_parser import ASSET_CASH, ASSET_EQUITY
 from database import SessionLocal
 from fundamentals_service import (
+    DEFAULT_FUNDAMENTALS_TTL_HOURS,
     MAX_UNCACHED_BATCH,
     FundamentalsService,
     resolve_target_price,
@@ -80,6 +81,7 @@ from security_guardrails import (
     SecurityGuardrailService,
     classify_security,
 )
+from session_cache import get_cached_market_regime, get_cached_technicals
 from ui_components import (
     escape_md_dollars,
     format_fetched_cell,
@@ -106,124 +108,6 @@ def _fmt_currency(value: Optional[float]) -> str:
     if value is None or pd.isna(value):
         return "—"
     return f"${float(value):,.2f}"
-
-
-def _get_cached_market_regime(
-    market_service: MarketDataService,
-    force_refresh: bool,
-    sector_etfs: Optional[List[str]] = None,
-) -> MarketRegimeSnapshot:
-    """Reuse daily SPY/IWM/^VIX + SPDR Sector ETF Market Regime snapshot shared across pages."""
-    today_et = datetime.now(timezone.utc).astimezone(EASTERN_TZ).strftime("%Y-%m-%d")
-    requested_etfs = sorted({(e or "").strip().upper() for e in (sector_etfs or []) if e and str(e).strip()})
-    cache_key = "market_regime_cache_v1"
-    cached = st.session_state.get(cache_key)
-
-    if cached is not None and not force_refresh and cached.get("date") == today_et:
-        cached_etfs = set(cached.get("sector_etfs") or set())
-        missing_etfs = [e for e in requested_etfs if e not in cached_etfs]
-        if not missing_etfs:
-            return cached["regime"]
-        raw_dfs = dict(cached.get("raw_dfs") or {})
-        if raw_dfs:
-            extra_res = market_service.get_historical_data_batch(
-                missing_etfs,
-                period="3mo",
-                interval="1d",
-                broker_name=None,
-            )
-            for etf in missing_etfs:
-                r = extra_res.get(etf)
-                if r and r.is_available:
-                    raw_dfs[etf] = r.data
-            all_etfs = cached_etfs | set(missing_etfs)
-            sector_dfs = {e: raw_dfs[e] for e in all_etfs if e in raw_dfs}
-            regime = compute_market_regime(
-                spy_df=raw_dfs.get("SPY"),
-                iwm_df=raw_dfs.get("IWM"),
-                vix_df=raw_dfs.get("^VIX"),
-                fetched_at=cached.get("fetched_at"),
-                sector_dfs=sector_dfs,
-            )
-            st.session_state[cache_key] = {
-                "date": today_et,
-                "regime": regime,
-                "sector_etfs": all_etfs,
-                "raw_dfs": raw_dfs,
-                "fetched_at": cached.get("fetched_at"),
-            }
-            return regime
-
-    symbols_to_fetch = ["SPY", "IWM", "^VIX"] + [e for e in requested_etfs if e not in ("SPY", "IWM", "^VIX")]
-    batch_res = market_service.get_historical_data_batch(
-        symbols_to_fetch,
-        period="2y",
-        interval="1d",
-        broker_name=None,
-    )
-    raw_dfs = {
-        sym: res.data
-        for sym, res in batch_res.items()
-        if res is not None and res.is_available and res.data is not None
-    }
-    spy_res = batch_res.get("SPY")
-    fetched_at = spy_res.fetched_at if spy_res else None
-    sector_dfs = {e: raw_dfs[e] for e in requested_etfs if e in raw_dfs}
-    regime = compute_market_regime(
-        spy_df=raw_dfs.get("SPY"),
-        iwm_df=raw_dfs.get("IWM"),
-        vix_df=raw_dfs.get("^VIX"),
-        fetched_at=fetched_at,
-        sector_dfs=sector_dfs,
-    )
-    st.session_state[cache_key] = {
-        "date": today_et,
-        "regime": regime,
-        "sector_etfs": set(requested_etfs),
-        "raw_dfs": raw_dfs,
-        "fetched_at": fetched_at,
-    }
-    return regime
-
-
-def _get_cached_technicals(
-    market_service: MarketDataService,
-    symbols: List[str],
-    live_quotes: Dict[str, PriceQuote],
-    force_refresh: bool,
-) -> Dict[str, StockTechnicals]:
-    """Compute and cache daily 2-year OHLCV technicals across candidate symbols (1 batch call)."""
-    today_et = datetime.now(timezone.utc).astimezone(EASTERN_TZ).strftime("%Y-%m-%d")
-    cache_key = "portfolio_ohlcv_cache_v1"
-    cache = st.session_state.get(cache_key)
-    if cache is None or cache.get("date") != today_et or force_refresh:
-        cache = {"date": today_et, "results": {}}
-        st.session_state[cache_key] = cache
-
-    cached_results = cache["results"]
-    missing = [s for s in symbols if s not in cached_results]
-    if missing:
-        batch_res = market_service.get_historical_data_batch(
-            missing,
-            period="2y",
-            interval="1d",
-            broker_name="Fidelity",
-        )
-        for sym in missing:
-            cached_results[sym] = batch_res.get(sym)
-
-    tech_map: Dict[str, StockTechnicals] = {}
-    for sym in symbols:
-        hist = cached_results.get(sym)
-        quote = live_quotes.get(sym)
-        live_p = quote.price if (quote is not None and quote.is_available) else None
-        tech_map[sym] = compute_stock_technicals(
-            symbol=sym,
-            ohlcv_df=hist.data if (hist is not None and hist.is_available) else None,
-            fetched_at=hist.fetched_at if hist is not None else None,
-            live_price=live_p,
-        )
-    return tech_map
 
 
 def _build_tranche_text(opp: BuyOpportunityEvaluation, cash_amount: float) -> str:
@@ -341,7 +225,7 @@ def _render_opportunity_card(
 
     guard_html = ""
     if guardrail.is_flagged:
-        b_cls = f"guard-t{guardrail.risk_tier}" if guardrail.risk_tier in (1, 2, 3) else "guard-t3"
+        b_cls = f"guardrail-t{guardrail.risk_tier}" if guardrail.risk_tier in (1, 2, 3) else "guardrail-t3"
         guard_html = " ".join(
             f'<span class="action-badge {b_cls}">{html.escape(b)}</span>'
             for b in guardrail.badges[:2]
@@ -717,7 +601,7 @@ try:
             needed_sector_etfs.append(etf)
 
     with st.spinner(f"⏳ Scoring {len(filtered_symbols)} holding & watchlist candidates..."):
-        market_regime = _get_cached_market_regime(
+        market_regime = get_cached_market_regime(
             market_service,
             force_refresh=force_refresh_all,
             sector_etfs=needed_sector_etfs,
@@ -728,7 +612,7 @@ try:
             force_refresh=force_refresh_all,
             auto_fetch_missing=True,
         )
-        all_technicals = _get_cached_technicals(
+        all_technicals = get_cached_technicals(
             market_service,
             filtered_symbols,
             live_quotes,
@@ -748,7 +632,7 @@ try:
                 f"✨ Enrich Missing ({min(len(missing_fund_syms), MAX_UNCACHED_BATCH)})",
                 key="deploy_enrich_missing_btn",
                 use_container_width=True,
-                help=f"Rate-limited Yahoo Finance fundamentals pull (up to {MAX_UNCACHED_BATCH} tickers per click; cached 24h).",
+                help=f"Rate-limited Yahoo Finance fundamentals pull (up to {MAX_UNCACHED_BATCH} tickers per click; cached {DEFAULT_FUNDAMENTALS_TTL_HOURS}h).",
             ):
                 with st.spinner("Fetching Wall Street targets & sector data (rate-limited)..."):
                     fundamentals_service.get_fundamentals_batch(
