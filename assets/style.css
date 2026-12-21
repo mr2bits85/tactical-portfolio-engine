@@ -1139,6 +1139,40 @@ h1, h2, h3 {
     border-color: #fed7aa;
 }
 
+.opp-source-pill.src-in-portfolio {
+    background-color: #e0f2fe;
+    color: #0369a1;
+    border-color: #7dd3fc;
+}
+
+.opp-source-pill.src-custom {
+    background-color: #fae8ff;
+    color: #86198f;
+    border-color: #f0abfc;
+}
+
+.action-badge.entry-breakout {
+    background-color: #dcfce7;
+    color: #166534;
+    border: 1px solid #86efac;
+}
+
+.action-badge.entry-pullback {
+    background-color: #eff6ff;
+    color: #1d4ed8;
+    border: 1px solid #bfdbfe;
+}
+
+.watchlist-proximity-banner {
+    background-color: #fffbeb;
+    border: 1px solid #fcd34d;
+    border-left: 4px solid #d97706;
+    border-radius: 0.42rem;
+    padding: 0.45rem 0.75rem;
+    font-size: 0.81rem;
+    color: #92400e;
+}
+
 .opp-tranche-banner {
     background-color: #f0fdf4;
     border: 1px solid #bbf7d0;

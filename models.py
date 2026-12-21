@@ -79,6 +79,7 @@ class UserTargetWatchlists(Base):
     user_id: Mapped[int] = mapped_column(Integer, nullable=False)  # Foreign key to users.id
     symbol: Mapped[str] = mapped_column(String(20), nullable=False)
     custom_buy_target: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    custom_breakout_target: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     is_monitored: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime.datetime] = mapped_column(DateTime, server_default=func.now())
 

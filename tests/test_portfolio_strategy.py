@@ -1408,5 +1408,152 @@ class TestBundleCLogicCalibrationAndDoNotTrade(unittest.TestCase):
         self.assertIn("value-trap guard", why_trap or "")
 
 
+class TestPart3AWatchlistAndDualEntries(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(self.engine)
+        self.Session = sessionmaker(bind=self.engine)
+        self.session = self.Session()
+        self.user = Users(email="wl_tester@development.local", role="user")
+        self.session.add(self.user)
+        self.session.commit()
+        self.svc = PortfolioStrategyService(self.session)
+
+    def tearDown(self):
+        self.session.close()
+        self.engine.dispose()
+
+    def test_tightened_buy_zone_width_caps(self):
+        # Case 1 (CLS-style): Below BOTH 50 SMA and 100 SMA with deep 200 SMA floor ($181.84 vs $229 live)
+        # Previously stretched to $181.84-$222.22 (~22% wide); now hugs floor +6% ($181.84-$192.75)
+        tech_cls = _make_tech(
+            symbol="CLS", ema_20=235.0, sma_50=248.0, sma_50_slope_pct=-1.5,
+            sma_100=238.0, sma_200=181.84, high_52=290.0, low_10=218.0, atr_14=8.0,
+            is_falling_knife=False,
+        )
+        p2_cls = evaluate_pass2_technicals("CLS", 229.0, tech_cls, bucket=BUCKET_CORE)
+        self.assertAlmostEqual(p2_cls.buy_zone_low, 181.84, places=2)
+        self.assertAlmostEqual(p2_cls.buy_zone_high, 181.84 * 1.06, places=2)
+        self.assertLess((p2_cls.buy_zone_high - p2_cls.buy_zone_low) / p2_cls.buy_zone_low, 0.065)
+        # Also exposes Confirmation Entry above 50 SMA
+        self.assertIsNotNone(p2_cls.confirm_add_price)
+        self.assertAlmostEqual(p2_cls.confirm_add_price, 248.0 * 1.01, places=2)
+
+        # Case 2 (Parabolic uptrend): 100 SMA ($150) is 25% below 50 SMA ($200) -> capped at 10% ($180-$200)
+        tech_fast = _make_tech(
+            symbol="FAST", ema_20=210.0, sma_50=200.0, sma_50_slope_pct=5.0,
+            sma_100=150.0, sma_200=130.0, high_52=225.0, low_10=205.0, atr_14=5.0,
+        )
+        p2_fast = evaluate_pass2_technicals("FAST", 215.0, tech_fast, bucket=BUCKET_CORE)
+        self.assertAlmostEqual(p2_fast.buy_zone_high, 200.0, places=2)
+        self.assertAlmostEqual(p2_fast.buy_zone_low, 180.0, places=2)
+        self.assertIn("Capped", p2_fast.buy_zone_label)
+
+    def test_breakout_confirmed_near_breakout_and_chase_cap(self):
+        from portfolio_strategy_service import (
+            ENTRY_TYPE_BREAKOUT,
+            OPP_GROUP_EXTENDED,
+            OPP_GROUP_IN_ZONE,
+            OPP_GROUP_NEAR_ZONE,
+            evaluate_buy_opportunity,
+        )
+
+        q_strong = QuantRatingResult(
+            raw_symbol="CLS", matched_symbol="CLS", quant_rating=4.7,
+            sa_analyst_rating=4.3, wall_street_rating=4.5, quant_ranking=25,
+            asset_class="STOCK", name="Celestica", uploaded_at=datetime.now(timezone.utc),
+            is_stale=False, is_available=True,
+        )
+        tech = _make_tech(
+            symbol="CLS", ema_20=230.0, sma_50=225.0, sma_50_slope_pct=-0.5,
+            sma_100=235.0, sma_200=190.0, high_52=280.0, low_10=215.0, atr_14=5.0,
+        )
+        p1 = evaluate_pass1_quality("CLS", 240.0, tech, quant_rating_result=q_strong)
+        p2 = evaluate_pass2_technicals("CLS", 240.0, tech, bucket=BUCKET_CORE)
+
+        # 1. Fresh breakout (+2.0% above custom breakout $235.00, within 5% chase cap) -> IN_BUY_ZONE / BREAKOUT
+        opp_brk = evaluate_buy_opportunity(
+            "CLS", "Watchlist", 239.70, tech, p1, p2,
+            quant_rating_result=q_strong, custom_breakout_target=235.0,
+        )
+        self.assertEqual(opp_brk.group, OPP_GROUP_IN_ZONE)
+        self.assertEqual(opp_brk.entry_type, ENTRY_TYPE_BREAKOUT)
+        self.assertTrue(opp_brk.is_custom_target)
+
+        # 2. Ran +12% past breakout ($263.20 vs $235.00, exceeds chase cap) -> EXTENDED (never chases!)
+        opp_chased = evaluate_buy_opportunity(
+            "CLS", "Watchlist", 263.20, tech, p1, p2,
+            quant_rating_result=q_strong, custom_breakout_target=235.0,
+            manual_targets_only=True,
+        )
+        self.assertEqual(opp_chased.group, OPP_GROUP_EXTENDED)
+        self.assertEqual(opp_chased.entry_type, ENTRY_TYPE_BREAKOUT)
+
+        # 3. Approaching breakout from below ($228 vs $235 = 3.1% below, inside 5% near window) -> NEAR_BUY_ZONE / BREAKOUT
+        opp_near_brk = evaluate_buy_opportunity(
+            "CLS", "Watchlist", 228.0, tech, p1, p2,
+            quant_rating_result=q_strong, custom_breakout_target=235.0,
+            manual_targets_only=True,
+        )
+        self.assertEqual(opp_near_brk.group, OPP_GROUP_NEAR_ZONE)
+        self.assertEqual(opp_near_brk.entry_type, ENTRY_TYPE_BREAKOUT)
+        self.assertAlmostEqual(opp_near_brk.alert_price, 235.0, places=2)
+
+    def test_watchlist_dual_target_persistence_proximity_and_manual_only(self):
+        from portfolio_strategy_service import (
+            OPP_GROUP_EXTENDED,
+            OPP_GROUP_IN_ZONE,
+            check_manual_target_proximity,
+            evaluate_buy_opportunity,
+        )
+
+        # Persist and reset both custom targets independently
+        self.svc.add_to_watchlist(self.user.id, "CLS")
+        self.assertEqual(self.svc.get_user_watchlist_targets(self.user.id)["CLS"], (None, None))
+
+        self.svc.update_watchlist_targets(self.user.id, "CLS", custom_buy_target=185.0, custom_breakout_target=250.0)
+        self.assertEqual(self.svc.get_user_watchlist_targets(self.user.id)["CLS"], (185.0, 250.0))
+
+        # Reset breakout back to Auto while keeping pullback
+        self.svc.update_watchlist_targets(self.user.id, "CLS", custom_buy_target=185.0, custom_breakout_target=None)
+        self.assertEqual(self.svc.get_user_watchlist_targets(self.user.id)["CLS"], (185.0, None))
+
+        # Proximity check (2.0% threshold)
+        tech_cls = _make_tech(
+            symbol="CLS", ema_20=235.0, sma_50=248.0, sma_50_slope_pct=-1.5,
+            sma_100=238.0, sma_200=181.84, high_52=290.0, low_10=218.0, atr_14=8.0,
+        )
+        p2 = evaluate_pass2_technicals("CLS", 229.0, tech_cls, bucket=BUCKET_CORE)
+        # Auto Buy Zone is ~$181.84-$192.75; auto confirm is ~$250.48
+        # Inside zone ($185) + within 2% of confirm ($252) -> BOTH flagged
+        prox_hit = check_manual_target_proximity(185.0, 252.0, p2)
+        self.assertTrue(prox_hit.has_notice)
+        self.assertTrue(prox_hit.buy_overlaps_auto)
+        self.assertTrue(prox_hit.breakout_overlaps_auto)
+        self.assertEqual(len(prox_hit.notices), 2)
+
+        # Distinct manual targets > 2% away ($170 dip, $265 breakout) -> clear!
+        prox_clear = check_manual_target_proximity(170.0, 265.0, p2)
+        self.assertFalse(prox_clear.has_notice)
+        self.assertFalse(prox_clear.buy_overlaps_auto)
+        self.assertFalse(prox_clear.breakout_overlaps_auto)
+
+        # Zero-overlap manual_targets_only mode: ignores TPE auto Buy Zone ($181.84-$192.75)
+        # At live_price=$190 (inside auto zone!), a manual target of $170 stays EXTENDED (no duplicate hit)
+        p1 = evaluate_pass1_quality("CLS", 190.0, tech_cls)
+        opp_man = evaluate_buy_opportunity(
+            "CLS", "Watchlist (Custom)", 190.0, tech_cls, p1, p2,
+            custom_buy_target=170.0, manual_targets_only=True,
+        )
+        self.assertEqual(opp_man.group, OPP_GROUP_EXTENDED)
+        # At live_price=$169 (below manual target $170) -> IN_BUY_ZONE
+        opp_man_hit = evaluate_buy_opportunity(
+            "CLS", "Watchlist (Custom)", 169.0, tech_cls, p1, p2,
+            custom_buy_target=170.0, manual_targets_only=True,
+        )
+        self.assertEqual(opp_man_hit.group, OPP_GROUP_IN_ZONE)
+        self.assertTrue(opp_man_hit.is_custom_target)
+
+
 if __name__ == "__main__":
     unittest.main()

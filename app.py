@@ -45,6 +45,7 @@ from portfolio_strategy_service import (
     DEDICATED_MANAGER_SYMBOLS,
     DEPLOY_DEFAULT_MIN_QUALITY,
     DEPLOY_DEFAULT_MIN_SCORE,
+    ENTRY_TYPE_BREAKOUT,
     OPP_GROUP_IN_ZONE,
     OPP_GROUP_NEAR_ZONE,
     PRIORITY_ON_TRACK,
@@ -55,6 +56,7 @@ from portfolio_strategy_service import (
     MarketRegimeSnapshot,
     PortfolioStrategyService,
     StockTechnicals,
+    check_manual_target_proximity,
     compute_market_regime,
     compute_stock_technicals,
     evaluate_acknowledgement_state,
@@ -251,7 +253,7 @@ try:
     # 1. Load Accounts, Holdings (Equities, Options, Cash), Watchlist, Gameplan & Quant Freshness
     acct_rows = []
     snap_rows = []
-    watchlist_map: Dict[str, Optional[float]] = {}
+    watchlist_targets: Dict[str, Any] = {}
     active_gameplan_count = 0
     user_categories: Dict[str, str] = {}
     user_convictions: Dict[str, Any] = {}
@@ -282,7 +284,7 @@ try:
             .where(BrokerageAccounts.user_id == current_user_id)
             .order_by(BrokerageAccounts.account_number, PortfolioSnapshots.symbol)
         ).fetchall()
-        watchlist_map = strategy_service.get_user_watchlist_map(current_user_id)
+        watchlist_targets = strategy_service.get_user_watchlist_targets(current_user_id)
         active_gameplan_count = len(strategy_service.get_active_gameplan_items(current_user_id))
         user_categories = strategy_service.get_user_categories(current_user_id)
         user_convictions = strategy_service.get_all_user_convictions(current_user_id)
@@ -296,7 +298,7 @@ try:
 
     agg_equities = _aggregate_equities(equity_rows)
     held_equity_syms = sorted(agg_equities.keys())
-    watchlist_only_syms = [s for s in sorted(watchlist_map.keys()) if s not in agg_equities and s not in DEDICATED_MANAGER_SYMBOLS]
+    watchlist_only_syms = [s for s in sorted(watchlist_targets.keys()) if s not in agg_equities and s not in DEDICATED_MANAGER_SYMBOLS]
 
     core_symbols: List[str] = []
     momentum_symbols: List[str] = []
@@ -453,7 +455,8 @@ try:
                 symbol=sym, source=BUCKET_CORE, live_price=live_p, technicals=tech,
                 pass1=pass1, pass2=pass2, quant_rating_result=q_res,
                 capped_upside_pct=res_tgt.live_upside_pct,
-                custom_buy_target=watchlist_map.get(sym),
+                custom_buy_target=None,
+                custom_breakout_target=None,
                 thesis_rule_name=ev.rule_name, bucket=BUCKET_CORE,
                 risk_tier=g_res.risk_tier, exclude_tier1=True,
             )
@@ -466,6 +469,29 @@ try:
                 else:
                     near_zone_qual_count += 1
                 top_deploy_opps.append({"symbol": sym, "opp": opp})
+            if sym in watchlist_targets:
+                c_buy, c_brk = watchlist_targets[sym]
+                if c_buy is not None or c_brk is not None:
+                    prox = check_manual_target_proximity(c_buy, c_brk, pass2)
+                    nb = c_buy if (c_buy is not None and not prox.buy_overlaps_auto) else None
+                    nbr = c_brk if (c_brk is not None and not prox.breakout_overlaps_auto) else None
+                    if nb is not None or nbr is not None:
+                        opp_c = evaluate_buy_opportunity(
+                            symbol=sym, source="Watchlist (Custom)", live_price=live_p, technicals=tech,
+                            pass1=pass1, pass2=pass2, quant_rating_result=q_res,
+                            capped_upside_pct=res_tgt.live_upside_pct,
+                            custom_buy_target=nb, custom_breakout_target=nbr,
+                            risk_tier=g_res.risk_tier, exclude_tier1=True, manual_targets_only=True,
+                        )
+                        ok_c, _ = passes_deploy_quality_gate(
+                            opp_c, min_score=DEPLOY_DEFAULT_MIN_SCORE, min_quality=DEPLOY_DEFAULT_MIN_QUALITY
+                        )
+                        if ok_c and opp_c.group in (OPP_GROUP_IN_ZONE, OPP_GROUP_NEAR_ZONE):
+                            if opp_c.group == OPP_GROUP_IN_ZONE:
+                                in_zone_qual_count += 1
+                            else:
+                                near_zone_qual_count += 1
+                            top_deploy_opps.append({"symbol": sym, "opp": opp_c})
 
     # Evaluate Momentum holdings
     for sym in momentum_symbols:
@@ -516,7 +542,8 @@ try:
                 symbol=sym, source=BUCKET_MOMENTUM, live_price=live_p, technicals=tech,
                 pass1=pass1, pass2=pass2, quant_rating_result=q_res,
                 capped_upside_pct=res_tgt.live_upside_pct,
-                custom_buy_target=watchlist_map.get(sym),
+                custom_buy_target=None,
+                custom_breakout_target=None,
                 bucket=BUCKET_MOMENTUM, risk_tier=g_res.risk_tier, exclude_tier1=True,
             )
             ok_gate, _ = passes_deploy_quality_gate(
@@ -528,6 +555,29 @@ try:
                 else:
                     near_zone_qual_count += 1
                 top_deploy_opps.append({"symbol": sym, "opp": opp})
+            if sym in watchlist_targets:
+                c_buy, c_brk = watchlist_targets[sym]
+                if c_buy is not None or c_brk is not None:
+                    prox = check_manual_target_proximity(c_buy, c_brk, pass2)
+                    nb = c_buy if (c_buy is not None and not prox.buy_overlaps_auto) else None
+                    nbr = c_brk if (c_brk is not None and not prox.breakout_overlaps_auto) else None
+                    if nb is not None or nbr is not None:
+                        opp_c = evaluate_buy_opportunity(
+                            symbol=sym, source="Watchlist (Custom)", live_price=live_p, technicals=tech,
+                            pass1=pass1, pass2=pass2, quant_rating_result=q_res,
+                            capped_upside_pct=res_tgt.live_upside_pct,
+                            custom_buy_target=nb, custom_breakout_target=nbr,
+                            risk_tier=g_res.risk_tier, exclude_tier1=True, manual_targets_only=True,
+                        )
+                        ok_c, _ = passes_deploy_quality_gate(
+                            opp_c, min_score=DEPLOY_DEFAULT_MIN_SCORE, min_quality=DEPLOY_DEFAULT_MIN_QUALITY
+                        )
+                        if ok_c and opp_c.group in (OPP_GROUP_IN_ZONE, OPP_GROUP_NEAR_ZONE):
+                            if opp_c.group == OPP_GROUP_IN_ZONE:
+                                in_zone_qual_count += 1
+                            else:
+                                near_zone_qual_count += 1
+                            top_deploy_opps.append({"symbol": sym, "opp": opp_c})
 
     # Evaluate Watchlist-only tickers for Deploy Capital preview
     for sym in watchlist_only_syms:
@@ -551,11 +601,13 @@ try:
         pass1 = evaluate_pass1_quality(sym, live_p, tech, q_res, market_regime, conv, fundamentals=f_snap)
         pass2 = evaluate_pass2_technicals(sym, live_p, tech, bucket=BUCKET_CORE)
         res_tgt = resolve_target_price(live_p, f_snap, q_res)
+        c_buy, c_brk = watchlist_targets.get(sym, (None, None))
         opp = evaluate_buy_opportunity(
             symbol=sym, source="Watchlist", live_price=live_p, technicals=tech,
             pass1=pass1, pass2=pass2, quant_rating_result=q_res,
             capped_upside_pct=res_tgt.live_upside_pct,
-            custom_buy_target=watchlist_map.get(sym),
+            custom_buy_target=c_buy,
+            custom_breakout_target=c_brk,
             risk_tier=g_res.risk_tier, exclude_tier1=True,
         )
         ok_gate, _ = passes_deploy_quality_gate(
@@ -675,8 +727,8 @@ try:
     dc_tone = "good" if in_zone_qual_count > 0 else ("info" if near_zone_qual_count > 0 else "info")
     dc_val = _fmt_short_usd(total_cash_val)
     dc_sub = (
-        f"{in_zone_qual_count} In Buy Zone · {near_zone_qual_count} Near Buy Zone (≥ {int(DEPLOY_DEFAULT_MIN_SCORE)}) · "
-        f"{len(watchlist_map)} Watchlist"
+        f"{in_zone_qual_count} Actionable · {near_zone_qual_count} Near Entry (≥ {int(DEPLOY_DEFAULT_MIN_SCORE)}) · "
+        f"{len(watchlist_targets)} Watchlist"
     )
 
     # Data Health card
@@ -875,12 +927,24 @@ try:
             sym = rec["symbol"]
             is_in = o.group == OPP_GROUP_IN_ZONE
             row_cls = "" if is_in else "near"
-            grp_lbl = "🟢 In Buy Zone Now" if is_in else "🟡 Near Buy Zone"
-            src_cls = "src-core" if o.source == BUCKET_CORE else ("src-momentum" if o.source == BUCKET_MOMENTUM else "")
+            grp_lbl = (
+                ("🟢 Breakout Confirmed" if o.entry_type == ENTRY_TYPE_BREAKOUT else "🟢 In Buy Zone Now")
+                if is_in
+                else ("🟡 Near Breakout" if o.entry_type == ENTRY_TYPE_BREAKOUT else "🟡 Near Buy Zone")
+            )
+            src_cls = (
+                "src-core"
+                if o.source == BUCKET_CORE
+                else ("src-momentum" if o.source == BUCKET_MOMENTUM else ("src-custom" if o.source == "Watchlist (Custom)" else ""))
+            )
             src_lbl = (
                 "🏛️ Core Holding"
                 if o.source == BUCKET_CORE
-                else ("🚀 Momentum Holding" if o.source == BUCKET_MOMENTUM else "⭐ Watchlist")
+                else (
+                    "🚀 Momentum Holding"
+                    if o.source == BUCKET_MOMENTUM
+                    else ("⭐ Watchlist · Custom" if o.source == "Watchlist (Custom)" else "⭐ Watchlist")
+                )
             )
             score_cls = "opp-score-high" if o.total_score >= 75 else "opp-score-mid"
             price_txt = _fmt_currency(o.live_price)

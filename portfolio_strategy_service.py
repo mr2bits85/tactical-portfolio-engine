@@ -155,6 +155,16 @@ NEAR_BUY_ZONE_DEFAULT_PCT: float = 5.0
 NEAR_BUY_ZONE_MAX_PCT: float = 15.0
 PROXIMITY_ATR_MULTIPLIER: float = 1.5
 
+# Core Buy Zone width caps & Breakout / Manual Target proximity rules (Part 3A)
+CORE_BUY_ZONE_MAX_WIDTH_PCT: float = 10.0       # Cap classic 100–50 SMA & Early Recovery buy zones at 10% width
+CORE_SUPPORT_ZONE_BAND_PCT: float = 6.0         # Below-50-SMA support buy zone hugs floor up to +6%
+BREAKOUT_CHASE_BASE_PCT: float = 5.0            # Breakout Confirmed stays actionable up to +5% (or 1x ATR, max 10%)
+BREAKOUT_CHASE_MAX_PCT: float = 10.0
+MANUAL_TARGET_PROXIMITY_PCT: float = 2.0        # Flag/dedupe manual targets within 2.0% of TPE auto targets
+
+ENTRY_TYPE_PULLBACK: str = "PULLBACK"
+ENTRY_TYPE_BREAKOUT: str = "BREAKOUT"
+
 # Deploy Capital Opportunity Groups & Quality Pruning Gates
 OPP_GROUP_IN_ZONE: str = "IN_BUY_ZONE"
 OPP_GROUP_NEAR_ZONE: str = "NEAR_BUY_ZONE"
@@ -495,11 +505,21 @@ class GuardrailAlertProximity:
 
 
 @dataclass(frozen=True)
+class ManualTargetProximityResult:
+    """Checks whether user-entered Watchlist targets overlap TPE's dynamically calculated levels."""
+
+    has_notice: bool
+    buy_overlaps_auto: bool
+    breakout_overlaps_auto: bool
+    notices: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class BuyOpportunityEvaluation:
     """Quality + Price/Entry buy opportunity ranking for Deploy Capital (Holdings + Watchlist)."""
 
     symbol: str
-    source: str  # "Core", "Momentum", or "Watchlist"
+    source: str  # "Core", "Momentum", "Watchlist", or "Watchlist (Custom)"
     group: str  # OPP_GROUP_IN_ZONE, OPP_GROUP_NEAR_ZONE, OPP_GROUP_EXTENDED, OPP_GROUP_EXCLUDED
     exclude_reason: Optional[str]
     total_score: float  # 0–100 (Quality 60 + Price 40)
@@ -512,13 +532,19 @@ class BuyOpportunityEvaluation:
     custom_buy_target: Optional[float]
     structural_floor: Optional[float]
     structural_floor_label: str
-    distance_to_zone_pct: Optional[float]  # 0 inside; >0 above buy_zone_high; <0 below buy_zone_low
+    distance_to_zone_pct: Optional[float]  # 0 inside; >0 above buy_zone_high/breakout; <0 below
     effective_near_window_pct: float
     atr_expanded: bool
     alert_price: Optional[float]
     capped_upside_pct: Optional[float]
     summary_note: str
     score_reasons: Tuple[str, ...] = ()
+    entry_type: str = ENTRY_TYPE_PULLBACK
+    confirm_entry_price: Optional[float] = None
+    confirm_entry_label: str = "—"
+    custom_breakout_target: Optional[float] = None
+    is_custom_target: bool = False
+    breakout_chase_window_pct: float = BREAKOUT_CHASE_BASE_PCT
 
 
 @dataclass(frozen=True)
@@ -1957,10 +1983,11 @@ def _compute_core_zones(
     )
 
     if is_recovery_mode and ref_price is not None:
-        # Pullback Add (strictly <= ref_price)
+        # Pullback Add (strictly <= ref_price, width capped at CORE_BUY_ZONE_MAX_WIDTH_PCT)
         if tech.ema_20 is not None and tech.sma_50 is not None and tech.ema_20 < ref_price and tech.sma_50 <= ref_price:
-            buy_low = min(tech.ema_20, tech.sma_50)
             buy_high = max(tech.ema_20, tech.sma_50)
+            raw_low = min(tech.ema_20, tech.sma_50)
+            buy_low = max(raw_low, buy_high * (1.0 - CORE_BUY_ZONE_MAX_WIDTH_PCT / 100.0))
             buy_label = "20 EMA – 50 SMA Pullback"
         elif tech.ema_20 is not None and tech.ema_20 < ref_price:
             low_cand = (
@@ -1968,8 +1995,11 @@ def _compute_core_zones(
                 if (tech.low_10 is not None and 0 < tech.low_10 < tech.ema_20)
                 else tech.ema_20 * 0.96
             )
-            buy_low = min(low_cand, tech.ema_20 * 0.97)
             buy_high = tech.ema_20
+            buy_low = max(
+                min(low_cand, tech.ema_20 * 0.97),
+                buy_high * (1.0 - CORE_BUY_ZONE_MAX_WIDTH_PCT / 100.0),
+            )
             buy_label = "Near 20-Day EMA Pullback"
         else:
             buy_low = ref_price * 0.92
@@ -1996,26 +2026,37 @@ def _compute_core_zones(
             confirm_add_price = ref_price * 1.03
             confirm_add_label = "Recovery Continuation (+3%)"
     else:
-        # Classic uptrend or below-MA Buy Zone (never placed above ref_price)
+        # Classic uptrend or below-MA Buy Zone (never placed above ref_price; width tightly capped)
         if (
             tech.sma_50 is not None
             and tech.sma_100 is not None
             and tech.sma_100 < tech.sma_50
             and (ref_price is None or tech.sma_100 <= ref_price)
         ):
-            buy_low = tech.sma_100
             buy_high = tech.sma_50 if (ref_price is None or tech.sma_50 <= ref_price * 1.05) else ref_price
-            buy_label = "100 SMA – 50 SMA"
+            min_low_cap = buy_high * (1.0 - CORE_BUY_ZONE_MAX_WIDTH_PCT / 100.0)
+            if tech.sma_100 < min_low_cap:
+                buy_low = min_low_cap
+                buy_label = f"-{CORE_BUY_ZONE_MAX_WIDTH_PCT:.0f}% to 50 SMA (Capped)"
+            else:
+                buy_low = tech.sma_100
+                buy_label = "100 SMA – 50 SMA"
         elif tech.sma_50 is not None and (ref_price is None or tech.sma_50 <= ref_price * 1.02):
             buy_low = tech.sma_50 * 0.95
             buy_high = tech.sma_50
             buy_label = "-5% to 50 SMA"
         elif ref_price is not None:
-            # Stock is below 50 SMA — anchor pullback support strictly below ref_price
-            # and expose reclaiming 50 SMA / 20 EMA as Confirmation Add!
+            # Stock is below 50 SMA — hug structural support tightly (max +6% above floor)
+            # and expose reclaiming 50 SMA / 20 EMA as Confirmation / Breakout Entry!
             if review_floor is not None and review_floor < ref_price:
                 buy_low = review_floor
-                buy_high = max(review_floor * 1.01, ref_price * 0.97)
+                upper_cap = min(
+                    ref_price * 0.97,
+                    review_floor * (1.0 + CORE_SUPPORT_ZONE_BAND_PCT / 100.0),
+                )
+                buy_high = max(review_floor * 1.01, upper_cap)
+                if buy_high >= ref_price:
+                    buy_high = max(review_floor, ref_price * 0.995)
                 buy_label = f"Support near {review_floor_label}"
             else:
                 buy_low = ref_price * 0.92
@@ -2137,6 +2178,73 @@ def evaluate_guardrail_alert_proximity(
     )
 
 
+def check_manual_target_proximity(
+    custom_buy_target: Optional[float],
+    custom_breakout_target: Optional[float],
+    pass2: Optional[Pass2TechnicalResult],
+    proximity_pct: float = MANUAL_TARGET_PROXIMITY_PCT,
+) -> ManualTargetProximityResult:
+    """
+    Check if manually entered Watchlist targets are close to (within `proximity_pct`,
+    default 2.0%) or inside TPE's dynamically calculated technical zones.
+    Used both for helpful Watchlist card banners and to prevent duplicate Deploy Capital
+    cards for tickers held in both Portfolio and Watchlist.
+    """
+    notices: List[str] = []
+    buy_overlaps = False
+    brk_overlaps = False
+
+    if (
+        custom_buy_target is not None
+        and custom_buy_target > 0
+        and pass2 is not None
+        and pass2.buy_zone_low is not None
+        and pass2.buy_zone_high is not None
+        and pass2.buy_zone_low > 0
+        and pass2.buy_zone_high > 0
+    ):
+        lo, hi = pass2.buy_zone_low, pass2.buy_zone_high
+        if lo <= custom_buy_target <= hi:
+            buy_overlaps = True
+            notices.append(
+                f"Manual Pullback Target (${custom_buy_target:,.2f}) falls inside TPE's automatic "
+                f"Buy Zone (${lo:,.2f}–${hi:,.2f}) — consider resetting to Auto to track dynamically."
+            )
+        else:
+            dist_lo = abs(custom_buy_target - lo) / lo * 100.0
+            dist_hi = abs(custom_buy_target - hi) / hi * 100.0
+            min_dist = min(dist_lo, dist_hi)
+            if min_dist <= proximity_pct:
+                buy_overlaps = True
+                notices.append(
+                    f"Manual Pullback Target (${custom_buy_target:,.2f}) is within {min_dist:.1f}% of TPE's "
+                    f"automatic Buy Zone (${lo:,.2f}–${hi:,.2f}) — consider resetting to Auto."
+                )
+
+    if (
+        custom_breakout_target is not None
+        and custom_breakout_target > 0
+        and pass2 is not None
+        and pass2.confirm_add_price is not None
+        and pass2.confirm_add_price > 0
+    ):
+        auto_c = pass2.confirm_add_price
+        diff_pct = abs(custom_breakout_target - auto_c) / auto_c * 100.0
+        if diff_pct <= proximity_pct:
+            brk_overlaps = True
+            notices.append(
+                f"Manual Breakout Target (${custom_breakout_target:,.2f}) is within {diff_pct:.1f}% of TPE's "
+                f"automatic Confirmation Entry (${auto_c:,.2f}, {pass2.confirm_add_label}) — consider resetting to Auto."
+            )
+
+    return ManualTargetProximityResult(
+        has_notice=bool(notices),
+        buy_overlaps_auto=buy_overlaps,
+        breakout_overlaps_auto=brk_overlaps,
+        notices=tuple(notices),
+    )
+
+
 def evaluate_buy_opportunity(
     symbol: str,
     source: str,
@@ -2152,13 +2260,17 @@ def evaluate_buy_opportunity(
     bucket: Optional[str] = None,
     risk_tier: Optional[int] = None,
     exclude_tier1: bool = True,
+    custom_breakout_target: Optional[float] = None,
+    manual_targets_only: bool = False,
 ) -> BuyOpportunityEvaluation:
     """
     Pure Quality + Price/Entry buy-opportunity evaluator for Deploy Capital (Holdings + Watchlist).
-    Separates eligible stocks cleanly into:
-      - `IN_BUY_ZONE`: inside [buy_zone_low, buy_zone_high] (or <= optional custom_buy_target)
-      - `NEAR_BUY_ZONE`: within `max(near_zone_pct, 1.5x ATR)` of the Buy Zone
-      - `EXTENDED`: valid candidate waiting for a pullback
+    Tracks BOTH Pullback / Support entries AND Confirmation / Breakout entries (with a tight
+    max(5%, 1xATR) breakout chase cap) and separates eligible stocks into:
+      - `IN_BUY_ZONE`: inside Pullback Buy Zone / <= custom_buy_target OR freshly broke above
+                       Confirmation/Breakout Entry within the chase cap
+      - `NEAR_BUY_ZONE`: within `max(near_zone_pct, 1.5x ATR)` of either Pullback or Breakout target
+      - `EXTENDED`: valid candidate waiting for a pullback or breakout
       - `EXCLUDED`: blocked (Falling Knife, Hold & Watch, Exit Plan, Do Not Trade, Tier 1, or missing price)
     """
     sym = (symbol or "").strip().upper()
@@ -2170,10 +2282,46 @@ def evaluate_buy_opportunity(
         atr_multiplier=PROXIMITY_ATR_MULTIPLIER,
         max_pct=NEAR_BUY_ZONE_MAX_PCT,
     )
+    atr_1x_pct = (
+        (atr_14 / live_price) * 100.0
+        if (atr_14 is not None and atr_14 > 0 and live_price is not None and live_price > 0)
+        else 0.0
+    )
+    chase_window_pct = round(min(BREAKOUT_CHASE_MAX_PCT, max(BREAKOUT_CHASE_BASE_PCT, atr_1x_pct)), 1)
 
-    buy_low = pass2.buy_zone_low if pass2 is not None else None
-    buy_high = pass2.buy_zone_high if pass2 is not None else None
-    buy_label = pass2.buy_zone_label if pass2 is not None else "Unavailable"
+    eff_custom_buy = (
+        float(custom_buy_target)
+        if (custom_buy_target is not None and float(custom_buy_target) > 0)
+        else None
+    )
+    eff_custom_breakout = (
+        float(custom_breakout_target)
+        if (custom_breakout_target is not None and float(custom_breakout_target) > 0)
+        else None
+    )
+
+    buy_low = pass2.buy_zone_low if (pass2 is not None and not manual_targets_only) else None
+    buy_high = pass2.buy_zone_high if (pass2 is not None and not manual_targets_only) else None
+    buy_label = (
+        "Custom Pullback Target"
+        if eff_custom_buy is not None
+        else (pass2.buy_zone_label if pass2 is not None else "Unavailable")
+    )
+    auto_confirm_price = (
+        pass2.confirm_add_price
+        if (pass2 is not None and not manual_targets_only and pass2.confirm_add_price is not None)
+        else None
+    )
+    auto_confirm_label = (
+        pass2.confirm_add_label
+        if (pass2 is not None and auto_confirm_price is not None)
+        else "—"
+    )
+    active_breakout_price = eff_custom_breakout if eff_custom_breakout is not None else auto_confirm_price
+    active_breakout_label = (
+        "Custom Breakout Target" if eff_custom_breakout is not None else auto_confirm_label
+    )
+
     floor = pass2.structural_floor if pass2 is not None else None
     floor_label = pass2.structural_floor_label if pass2 is not None else "Unavailable"
 
@@ -2190,96 +2338,153 @@ def evaluate_buy_opportunity(
             buy_zone_low=buy_low,
             buy_zone_high=buy_high,
             buy_zone_label=buy_label,
-            custom_buy_target=custom_buy_target,
+            custom_buy_target=eff_custom_buy,
             structural_floor=floor,
             structural_floor_label=floor_label,
             distance_to_zone_pct=None,
             effective_near_window_pct=eff_near_pct,
             atr_expanded=atr_exp,
-            alert_price=buy_high,
+            alert_price=eff_custom_buy or buy_high or active_breakout_price,
             capped_upside_pct=capped_upside_pct,
             summary_note=reason,
             score_reasons=(reason,),
+            entry_type=ENTRY_TYPE_PULLBACK,
+            confirm_entry_price=active_breakout_price,
+            confirm_entry_label=active_breakout_label,
+            custom_breakout_target=eff_custom_breakout,
+            is_custom_target=bool(eff_custom_buy or eff_custom_breakout),
+            breakout_chase_window_pct=chase_window_pct,
         )
 
     # 1. Hard eligibility guardrails
     if live_price is None or live_price <= 0:
         return _excluded("Live price unavailable (fail-closed)")
-    if bucket == BUCKET_DO_NOT_TRADE:
+    if bucket == BUCKET_DO_NOT_TRADE and not manual_targets_only:
         return _excluded("Assigned to Do Not Trade bucket")
-    if thesis_rule_name == "CORE_THESIS_HOLD_ONLY":
+    if thesis_rule_name == "CORE_THESIS_HOLD_ONLY" and not manual_targets_only:
         return _excluded("Hold & Watch active (new capital paused)")
-    if thesis_rule_name == "CORE_THESIS_EXIT_PLAN":
+    if thesis_rule_name == "CORE_THESIS_EXIT_PLAN" and not manual_targets_only:
         return _excluded("Weakened thesis (Exit / Trim Plan active)")
     if exclude_tier1 and risk_tier == 1:
         return _excluded("Tier 1 Tax Trap excluded (MLP / K-1 / PFIC)")
     if technicals is not None and technicals.is_available and technicals.is_falling_knife:
         return _excluded("Falling Knife active — wait for 20-Day EMA stabilization")
-    if (buy_low is None or buy_high is None) and (custom_buy_target is None or custom_buy_target <= 0):
-        return _excluded("Insufficient history to compute a Buy Zone")
+    if manual_targets_only and eff_custom_buy is None and eff_custom_breakout is None:
+        return _excluded("No manual Watchlist target set")
+    if (
+        (buy_low is None or buy_high is None)
+        and eff_custom_buy is None
+        and active_breakout_price is None
+    ):
+        return _excluded("Insufficient history to compute an entry zone")
 
-    # 2. Classify Buy Zone Group: IN_BUY_ZONE vs NEAR_BUY_ZONE vs EXTENDED
+    # 2. Classify Entry Group (IN_BUY_ZONE vs NEAR_BUY_ZONE vs EXTENDED) & Entry Type (PULLBACK vs BREAKOUT)
+    use_auto_pullback = (not manual_targets_only) and (eff_custom_buy is None)
     group = OPP_GROUP_EXTENDED
+    entry_type = ENTRY_TYPE_PULLBACK
     dist_pct: Optional[float] = None
-    alert_price: Optional[float] = buy_high
-    hit_custom = bool(
-        custom_buy_target is not None
-        and custom_buy_target > 0
-        and live_price <= custom_buy_target
-        and (floor is None or live_price >= floor)
+    alert_price: Optional[float] = eff_custom_buy or buy_high or active_breakout_price
+    is_custom_active = False
+
+    hit_custom_dip = bool(
+        eff_custom_buy is not None
+        and live_price <= eff_custom_buy
+        and (floor is None or live_price >= floor or manual_targets_only)
     )
     in_tech_zone = bool(
-        buy_low is not None
+        use_auto_pullback
+        and buy_low is not None
         and buy_high is not None
         and buy_low <= live_price <= buy_high
     )
+    breakout_above_pct: Optional[float] = (
+        ((live_price - active_breakout_price) / active_breakout_price) * 100.0
+        if (active_breakout_price is not None and active_breakout_price > 0)
+        else None
+    )
+    hit_breakout = bool(
+        breakout_above_pct is not None and 0.0 <= breakout_above_pct <= chase_window_pct
+    )
 
-    if in_tech_zone or hit_custom:
+    if in_tech_zone or hit_custom_dip:
         group = OPP_GROUP_IN_ZONE
+        entry_type = ENTRY_TYPE_PULLBACK
         dist_pct = 0.0
-        alert_price = custom_buy_target if hit_custom and not in_tech_zone else buy_high
+        is_custom_active = hit_custom_dip
+        alert_price = eff_custom_buy if hit_custom_dip else buy_high
+    elif hit_breakout and active_breakout_price is not None and breakout_above_pct is not None:
+        group = OPP_GROUP_IN_ZONE
+        entry_type = ENTRY_TYPE_BREAKOUT
+        dist_pct = round(breakout_above_pct, 2)
+        is_custom_active = eff_custom_breakout is not None
+        alert_price = active_breakout_price
     else:
-        # Check distance to technical Buy Zone or custom target
-        dist_above_tech: Optional[float] = (
-            ((live_price - buy_high) / buy_high) * 100.0
-            if (buy_high is not None and buy_high > 0 and live_price > buy_high)
-            else None
-        )
-        dist_above_custom: Optional[float] = (
-            ((live_price - custom_buy_target) / custom_buy_target) * 100.0
-            if (custom_buy_target is not None and custom_buy_target > 0 and live_price > custom_buy_target)
-            else None
-        )
-        dist_below_tech: Optional[float] = (
-            ((live_price - buy_low) / buy_low) * 100.0  # negative value
-            if (buy_low is not None and buy_low > 0 and live_price < buy_low)
-            else None
-        )
+        # Compare proximity to Pullback target (from above) vs Breakout target (from below)
+        # Candidate tuple: (abs_dist_pct, signed_dist_pct, trigger_price, entry_type_str, is_custom)
+        near_candidates: List[Tuple[float, float, float, str, bool]] = []
+        ext_candidates: List[Tuple[float, float, float, str, bool]] = []
 
-        # Pick nearest upper trigger (tech Buy Zone top vs custom buy target)
-        upper_candidates: List[Tuple[float, float]] = []
-        if dist_above_tech is not None and buy_high is not None:
-            upper_candidates.append((dist_above_tech, buy_high))
-        if dist_above_custom is not None and custom_buy_target is not None:
-            upper_candidates.append((dist_above_custom, custom_buy_target))
-
-        if upper_candidates:
-            best_dist, best_alert = min(upper_candidates, key=lambda x: x[0])
-            dist_pct = round(best_dist, 2)
-            alert_price = best_alert
-            if best_dist <= eff_near_pct:
-                group = OPP_GROUP_NEAR_ZONE
-        elif dist_below_tech is not None:
-            # Slightly below Buy Zone low but still above structural support (and not falling knife)
-            dist_pct = round(dist_below_tech, 2)
-            alert_price = buy_low
+        # 2a. Pullback from above
+        if eff_custom_buy is not None and live_price > eff_custom_buy:
+            d_dip = ((live_price - eff_custom_buy) / eff_custom_buy) * 100.0
+            cand = (d_dip, d_dip, eff_custom_buy, ENTRY_TYPE_PULLBACK, True)
+            if d_dip <= eff_near_pct:
+                near_candidates.append(cand)
+            else:
+                ext_candidates.append(cand)
+        elif use_auto_pullback and buy_high is not None and buy_high > 0 and live_price > buy_high:
+            d_dip = ((live_price - buy_high) / buy_high) * 100.0
+            cand = (d_dip, d_dip, buy_high, ENTRY_TYPE_PULLBACK, False)
+            if d_dip <= eff_near_pct:
+                near_candidates.append(cand)
+            else:
+                ext_candidates.append(cand)
+        elif use_auto_pullback and buy_low is not None and buy_low > 0 and live_price < buy_low:
+            d_below = ((live_price - buy_low) / buy_low) * 100.0  # negative
             above_floor = floor is None or live_price >= floor
-            if above_floor and abs(dist_below_tech) <= eff_near_pct:
-                group = OPP_GROUP_NEAR_ZONE
+            if above_floor and abs(d_below) <= eff_near_pct:
+                near_candidates.append((abs(d_below), d_below, buy_low, ENTRY_TYPE_PULLBACK, False))
+            else:
+                ext_candidates.append((abs(d_below), d_below, buy_low, ENTRY_TYPE_PULLBACK, False))
+
+        # 2b. Breakout from below (approaching Confirmation / Breakout trigger)
+        if active_breakout_price is not None and active_breakout_price > 0:
+            if live_price < active_breakout_price:
+                d_brk = ((active_breakout_price - live_price) / live_price) * 100.0
+                cand_b = (d_brk, -d_brk, active_breakout_price, ENTRY_TYPE_BREAKOUT, eff_custom_breakout is not None)
+                if d_brk <= eff_near_pct:
+                    near_candidates.append(cand_b)
+                else:
+                    ext_candidates.append(cand_b)
+            elif breakout_above_pct is not None and breakout_above_pct > chase_window_pct:
+                # Ran past the breakout chase cap -> Extended
+                ext_candidates.append(
+                    (
+                        breakout_above_pct,
+                        breakout_above_pct,
+                        active_breakout_price,
+                        ENTRY_TYPE_BREAKOUT,
+                        eff_custom_breakout is not None,
+                    )
+                )
+
+        if near_candidates:
+            _, best_signed, best_trig, best_etype, best_cust = min(near_candidates, key=lambda x: x[0])
+            group = OPP_GROUP_NEAR_ZONE
+            entry_type = best_etype
+            dist_pct = round(best_signed, 2)
+            alert_price = best_trig
+            is_custom_active = best_cust
+        elif ext_candidates:
+            _, best_signed, best_trig, best_etype, best_cust = min(ext_candidates, key=lambda x: x[0])
+            group = OPP_GROUP_EXTENDED
+            entry_type = best_etype
+            dist_pct = round(best_signed, 2)
+            alert_price = best_trig
+            is_custom_active = best_cust
 
     # 3. Quality Score (0–60 pts)
     reasons: List[str] = []
-    # 3a. Composite Quality (0–38 pts)
     base_q: Optional[float] = None
     if pass1 is not None and pass1.composite_score is not None:
         base_q = float(pass1.composite_score)
@@ -2290,10 +2495,9 @@ def evaluate_buy_opportunity(
         comp_pts = max(0.0, min(38.0, ((base_q - 1.0) / 4.0) * 38.0))
         reasons.append(f"Quality {base_q:.2f}/5")
     else:
-        comp_pts = 19.0  # Neutral midpoint when ratings missing
+        comp_pts = 19.0
         reasons.append("Quality: Neutral (no rating)")
 
-    # 3b. Relative Strength vs SPY / Sector (0–12 pts)
     rs_pts = 6.0
     if pass1 is not None:
         if pass1.rs_label == "Outperforming":
@@ -2305,7 +2509,6 @@ def evaluate_buy_opportunity(
         else:
             rs_pts = 7.5 if pass1.rs_sector_label == "Outperforming" else 6.5
 
-    # 3c. Optional Fresh Personal Conviction (0–10 pts; neutral 5 when Not Rated)
     conv_pts = 5.0
     if pass1 is not None and pass1.conviction is not None and pass1.conviction.is_available and pass1.conviction.score is not None:
         conv_pts = float(pass1.conviction.score) * 2.0
@@ -2314,17 +2517,26 @@ def evaluate_buy_opportunity(
     quality_score = round(max(0.0, min(60.0, comp_pts + rs_pts + conv_pts)), 1)
 
     # 4. Price / Entry Score (0–40 pts)
-    # 4a. Buy Zone Position & Margin (0–22 pts)
     if group == OPP_GROUP_IN_ZONE:
-        if buy_low is not None and buy_high is not None and buy_high > buy_low and in_tech_zone:
-            # Closer to buy_low = deeper pullback inside support = higher score (16..22)
+        if entry_type == ENTRY_TYPE_BREAKOUT:
+            # Fresh breakout right above trigger = 22 pts; near edge of chase cap = 16 pts
+            chase_ratio = max(0.0, min(1.0, (dist_pct or 0.0) / max(chase_window_pct, 1.0)))
+            zone_pts = 22.0 - (chase_ratio * 6.0)
+            reasons.append(f"Breakout Confirmed (+{dist_pct or 0.0:.1f}%)")
+        elif buy_low is not None and buy_high is not None and buy_high > buy_low and in_tech_zone:
             depth = max(0.0, min(1.0, (buy_high - live_price) / (buy_high - buy_low)))
             zone_pts = 16.0 + (depth * 6.0)
+            reasons.append("In Buy Zone")
         else:
             zone_pts = 19.0
-        reasons.append("In Buy Zone")
+            reasons.append("Custom Dip Target Hit" if hit_custom_dip else "In Buy Zone")
     elif group == OPP_GROUP_NEAR_ZONE:
-        if dist_pct is not None and dist_pct < 0:
+        if entry_type == ENTRY_TYPE_BREAKOUT:
+            d_pos = abs(dist_pct or 0.0)
+            ratio = max(0.0, min(1.0, 1.0 - (d_pos / max(eff_near_pct, 0.5))))
+            zone_pts = 6.0 + (ratio * 8.0)
+            reasons.append(f"-{d_pos:.1f}% to Breakout")
+        elif dist_pct is not None and dist_pct < 0:
             zone_pts = 15.0
             reasons.append(f"{abs(dist_pct):.1f}% below zone (above floor)")
         else:
@@ -2333,10 +2545,9 @@ def evaluate_buy_opportunity(
             zone_pts = 6.0 + (ratio * 8.0)
             reasons.append(f"+{d_pos:.1f}% to Buy Zone")
     else:
-        d_pos = max(0.0, dist_pct or 0.0)
+        d_pos = abs(dist_pct or 0.0)
         zone_pts = max(0.0, 5.0 - (d_pos * 0.25))
 
-    # 4b. Capped Wall Street Target Upside (0–12 pts; neutral 5 pts if unavailable)
     if capped_upside_pct is not None:
         clamped_up = max(-15.0, min(45.0, float(capped_upside_pct)))
         upside_pts = ((clamped_up + 15.0) / 60.0) * 12.0
@@ -2344,7 +2555,6 @@ def evaluate_buy_opportunity(
     else:
         upside_pts = 5.0
 
-    # 4c. Technical Posture Bonus (0–6 pts)
     posture = pass2.posture if pass2 is not None else None
     posture_pts = {
         POSTURE_BUY_ZONE: 6.0,
@@ -2353,6 +2563,8 @@ def evaluate_buy_opportunity(
         POSTURE_WEAK: 1.0,
         POSTURE_EXTENDED: 0.0,
     }.get(posture or "", 2.5)
+    if group == OPP_GROUP_IN_ZONE and entry_type == ENTRY_TYPE_BREAKOUT:
+        posture_pts = max(posture_pts, 5.0)
 
     price_score = round(max(0.0, min(40.0, zone_pts + upside_pts + posture_pts)), 1)
     total_score = round(min(100.0, quality_score + price_score), 1)
@@ -2360,8 +2572,13 @@ def evaluate_buy_opportunity(
     # 5. Concise actionable note
     win_lbl = f"{eff_near_pct:.1f}%{' (1.5×ATR)' if atr_exp else ''}"
     if group == OPP_GROUP_IN_ZONE:
-        if hit_custom and not in_tech_zone and custom_buy_target is not None:
-            summary_note = f"At or below your Custom Target (${custom_buy_target:,.2f}) — ready to scale in."
+        if entry_type == ENTRY_TYPE_BREAKOUT and active_breakout_price is not None:
+            summary_note = (
+                f"⬆️ Breakout Confirmed (+{dist_pct or 0.0:.1f}% above ${active_breakout_price:,.2f}, "
+                f"{active_breakout_label}; chase cap +{chase_window_pct:.1f}%) — ready for Tranche 1."
+            )
+        elif hit_custom_dip and eff_custom_buy is not None:
+            summary_note = f"At or below your Custom Pullback Target (${eff_custom_buy:,.2f}) — ready to scale in."
         elif buy_low is not None and buy_high is not None:
             summary_note = (
                 f"Inside Buy Zone (${buy_low:,.2f}–${buy_high:,.2f}, {buy_label}) — "
@@ -2370,20 +2587,35 @@ def evaluate_buy_opportunity(
         else:
             summary_note = "Inside Buy Zone — ready for Tranche 1 entry."
     elif group == OPP_GROUP_NEAR_ZONE:
-        if dist_pct is not None and dist_pct < 0 and buy_low is not None:
+        if entry_type == ENTRY_TYPE_BREAKOUT and alert_price is not None:
+            summary_note = (
+                f"⬆️ Approaching Breakout ({abs(dist_pct or 0.0):.1f}% below ${alert_price:,.2f}, "
+                f"{active_breakout_label}) — set Fidelity Price Alert at ${alert_price:,.2f}."
+            )
+        elif dist_pct is not None and dist_pct < 0 and buy_low is not None:
             summary_note = (
                 f"{abs(dist_pct):.1f}% below Buy Zone low (${buy_low:,.2f}) while holding above structural support — "
                 "watch for reversal confirmation before entering."
             )
         elif alert_price is not None and dist_pct is not None:
             summary_note = (
-                f"+{dist_pct:.1f}% above Buy Zone (inside {win_lbl} window) — "
-                f"set Fidelity Price Alert at ${alert_price:,.2f}."
+                f"+{dist_pct:.1f}% above {'Custom Target' if is_custom_active else 'Buy Zone'} "
+                f"(inside {win_lbl} window) — set Fidelity Price Alert at ${alert_price:,.2f}."
             )
         else:
             summary_note = f"Approaching Buy Zone (inside {win_lbl} window)."
     else:
-        if dist_pct is not None and alert_price is not None:
+        if entry_type == ENTRY_TYPE_BREAKOUT and alert_price is not None:
+            if dist_pct is not None and dist_pct > 0:
+                summary_note = (
+                    f"Extended (+{dist_pct:.1f}% past Breakout ${alert_price:,.2f}; above +{chase_window_pct:.1f}% chase cap) "
+                    "— wait for pullback."
+                )
+            else:
+                summary_note = (
+                    f"Waiting ({abs(dist_pct or 0.0):.1f}% below Breakout ${alert_price:,.2f}) — monitor for confirmation."
+                )
+        elif dist_pct is not None and alert_price is not None:
             summary_note = f"Extended (+{dist_pct:.1f}% above ${alert_price:,.2f}) — wait for a pullback."
         else:
             summary_note = "Extended above Buy Zone — wait for a pullback."
@@ -2400,7 +2632,7 @@ def evaluate_buy_opportunity(
         buy_zone_low=buy_low,
         buy_zone_high=buy_high,
         buy_zone_label=buy_label,
-        custom_buy_target=custom_buy_target,
+        custom_buy_target=eff_custom_buy,
         structural_floor=floor,
         structural_floor_label=floor_label,
         distance_to_zone_pct=dist_pct,
@@ -2410,6 +2642,12 @@ def evaluate_buy_opportunity(
         capped_upside_pct=capped_upside_pct,
         summary_note=summary_note,
         score_reasons=tuple(reasons),
+        entry_type=entry_type,
+        confirm_entry_price=active_breakout_price,
+        confirm_entry_label=active_breakout_label,
+        custom_breakout_target=eff_custom_breakout,
+        is_custom_target=is_custom_active,
+        breakout_chase_window_pct=chase_window_pct,
     )
 
 
@@ -4585,18 +4823,34 @@ class PortfolioStrategyService:
         )
         return list(self.session.execute(stmt).scalars().all())
 
-    def get_user_watchlist_map(self, user_id: int) -> Dict[str, Optional[float]]:
-        """Return `{SYMBOL: custom_buy_target}` for all active monitored watchlist entries."""
+    def get_user_watchlist_targets(
+        self,
+        user_id: int,
+    ) -> Dict[str, Tuple[Optional[float], Optional[float]]]:
+        """Return `{SYMBOL: (custom_buy_target, custom_breakout_target)}` for active watchlist rows."""
         rows = self.get_user_watchlist(user_id)
-        return {
-            (r.symbol or "").strip().upper(): (
+        out: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
+        for r in rows:
+            sym = (r.symbol or "").strip().upper()
+            if not sym:
+                continue
+            c_buy = (
                 float(r.custom_buy_target)
-                if r.custom_buy_target is not None and float(r.custom_buy_target) > 0
+                if (r.custom_buy_target is not None and float(r.custom_buy_target) > 0)
                 else None
             )
-            for r in rows
-            if r.symbol and str(r.symbol).strip()
-        }
+            c_brk = (
+                float(r.custom_breakout_target)
+                if (r.custom_breakout_target is not None and float(r.custom_breakout_target) > 0)
+                else None
+            )
+            out[sym] = (c_buy, c_brk)
+        return out
+
+    def get_user_watchlist_map(self, user_id: int) -> Dict[str, Optional[float]]:
+        """Return `{SYMBOL: custom_buy_target}` for all active monitored watchlist entries."""
+        targets = self.get_user_watchlist_targets(user_id)
+        return {sym: pair[0] for sym, pair in targets.items()}
 
     def is_in_watchlist(self, user_id: int, symbol: str) -> bool:
         """Check whether `symbol` is actively on `user_id`'s watchlist."""
@@ -4617,16 +4871,22 @@ class PortfolioStrategyService:
         user_id: int,
         symbol: str,
         custom_buy_target: Optional[float] = None,
+        custom_breakout_target: Optional[float] = None,
     ) -> UserTargetWatchlists:
         """Idempotently add or update `symbol` on `user_id`'s watchlist."""
         sym = (symbol or "").strip().upper()[:20]
         if not sym:
             raise ValueError("Symbol cannot be empty.")
-        clean_target: Optional[float] = None
+        clean_buy: Optional[float] = None
         if custom_buy_target is not None:
             t_val = float(custom_buy_target)
             if t_val > 0 and math.isfinite(t_val):
-                clean_target = round(t_val, 4)
+                clean_buy = round(t_val, 4)
+        clean_brk: Optional[float] = None
+        if custom_breakout_target is not None:
+            b_val = float(custom_breakout_target)
+            if b_val > 0 and math.isfinite(b_val):
+                clean_brk = round(b_val, 4)
 
         try:
             existing = self.session.execute(
@@ -4638,7 +4898,9 @@ class PortfolioStrategyService:
             if existing is not None:
                 existing.is_monitored = True
                 if custom_buy_target is not None:
-                    existing.custom_buy_target = clean_target
+                    existing.custom_buy_target = clean_buy
+                if custom_breakout_target is not None:
+                    existing.custom_breakout_target = clean_brk
                 self.session.commit()
                 self.session.refresh(existing)
                 return existing
@@ -4646,13 +4908,66 @@ class PortfolioStrategyService:
             row = UserTargetWatchlists(
                 user_id=user_id,
                 symbol=sym,
-                custom_buy_target=clean_target,
+                custom_buy_target=clean_buy,
+                custom_breakout_target=clean_brk,
                 is_monitored=True,
             )
             self.session.add(row)
             self.session.commit()
             self.session.refresh(row)
             return row
+        except Exception:
+            self.session.rollback()
+            raise
+
+    def update_watchlist_targets(
+        self,
+        user_id: int,
+        symbol: str,
+        custom_buy_target: Optional[float] = None,
+        custom_breakout_target: Optional[float] = None,
+    ) -> UserTargetWatchlists:
+        """
+        Explicitly set or clear (`None` = Reset to Auto) manual Pullback and Breakout
+        entry targets for `symbol` on `user_id`'s watchlist.
+        """
+        sym = (symbol or "").strip().upper()[:20]
+        if not sym:
+            raise ValueError("Symbol cannot be empty.")
+        clean_buy: Optional[float] = None
+        if custom_buy_target is not None:
+            v = float(custom_buy_target)
+            if v > 0 and math.isfinite(v):
+                clean_buy = round(v, 4)
+        clean_brk: Optional[float] = None
+        if custom_breakout_target is not None:
+            v = float(custom_breakout_target)
+            if v > 0 and math.isfinite(v):
+                clean_brk = round(v, 4)
+
+        try:
+            existing = self.session.execute(
+                select(UserTargetWatchlists).where(
+                    UserTargetWatchlists.user_id == user_id,
+                    UserTargetWatchlists.symbol == sym,
+                )
+            ).scalars().first()
+            if existing is None:
+                existing = UserTargetWatchlists(
+                    user_id=user_id,
+                    symbol=sym,
+                    custom_buy_target=clean_buy,
+                    custom_breakout_target=clean_brk,
+                    is_monitored=True,
+                )
+                self.session.add(existing)
+            else:
+                existing.is_monitored = True
+                existing.custom_buy_target = clean_buy
+                existing.custom_breakout_target = clean_brk
+            self.session.commit()
+            self.session.refresh(existing)
+            return existing
         except Exception:
             self.session.rollback()
             raise
