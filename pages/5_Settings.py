@@ -17,6 +17,11 @@ from database import SessionLocal
 from market_data_service import MarketDataService
 from models import BrokerageAccounts, PortfolioSnapshots, TickerMappings
 from security_guardrails import FLAG_METADATA, SecurityGuardrailService
+from tastytrade_client import (
+    TastytradeClient,
+    get_tastytrade_credential_status,
+    load_tastytrade_credentials,
+)
 from ui_components import render_sidebar, render_wiki_link_button
 
 st.set_page_config(
@@ -416,6 +421,54 @@ else:
                         )
                         st.success(f"Saved guardrail override for **{ov_sym.strip().upper()}**.")
                         st.rerun()
+
+        st.markdown("---")
+        st.subheader("⚡ Tastytrade API Connection Diagnostics")
+        tt_status = get_tastytrade_credential_status()
+        ts_c1, ts_c2, ts_c3, ts_c4 = st.columns([1.4, 1.4, 1.6, 1.4])
+        ts_c1.metric(
+            "Client Secret",
+            "Configured" if tt_status["has_client_secret"] else "Missing",
+        )
+        ts_c2.metric(
+            "Refresh Token",
+            "Configured" if tt_status["has_refresh_token"] else "Missing",
+        )
+        ts_c3.metric("Source", tt_status["source"])
+        ts_c4.metric("User-Agent", tt_status["user_agent"])
+
+        if not tt_status["configured"]:
+            st.info(
+                "Add `TASTYTRADE_CLIENT_SECRET` and `TASTYTRADE_REFRESH_TOKEN` to `.streamlit/secrets.toml` "
+                "(local dev) or mount them via Cloud Run Secret Manager (production) to enable live option quotes, "
+                "DXLink Greeks, and IVR."
+            )
+        else:
+            if st.button(
+                "🔌 Test Tastytrade Connection",
+                type="primary",
+                key="settings_test_tastytrade_btn",
+            ):
+                creds = load_tastytrade_credentials()
+                if creds is None:
+                    st.error("Unable to load Tastytrade credentials.")
+                else:
+                    with st.spinner("Testing OAuth2 token exchange, SPY Market Metrics (IVR), and DXLink quote token..."):
+                        res = TastytradeClient(creds).test_connection()
+                    if res.ok:
+                        ivr_str = f"{res.spy_ivr:.1f}%" if res.spy_ivr is not None else "—"
+                        iv_str = f"{res.spy_iv_index * 100.0:.1f}%" if res.spy_iv_index is not None else "—"
+                        st.success(
+                            f"✅ Tastytrade Production API Connected! "
+                            f"OAuth2 OK · SPY IVR: **{ivr_str}** (IV Index: **{iv_str}**) · DXLink Token OK."
+                        )
+                    else:
+                        st.error(
+                            f"❌ Tastytrade connection test failed "
+                            f"(OAuth: {'OK' if res.oauth_ok else 'FAIL'}, "
+                            f"Metrics: {'OK' if res.metrics_ok else 'FAIL'}, "
+                            f"DXLink Token: {'OK' if res.dxlink_token_ok else 'FAIL'}): {res.error}"
+                        )
 
     finally:
         session.close()

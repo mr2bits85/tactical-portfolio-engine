@@ -2692,11 +2692,23 @@ try:
     # Tab 5: Dedicated Options Holdings
     # ==========================================================
     elif active_tab == "OPTIONS":
-        st.subheader("📜 Options Holdings")
+        opt_hdr_col, opt_btn_col = st.columns([3.5, 1.5])
+        with opt_hdr_col:
+            st.subheader("📜 Options Holdings")
+        with opt_btn_col:
+            if st.button(
+                "⚡ Open Live Options Hub →",
+                type="primary",
+                use_container_width=True,
+                key="portfolio_jump_options_hub",
+            ):
+                st.switch_page("pages/9_Options.py")
+
         if option_rows:
             st.info(
-                f"ℹ️ Prices are based on value at time of upload ({snapshot_label}). "
-                "Live pricing coming in the future."
+                f"ℹ️ This quick summary shows upload-time values ({snapshot_label}). "
+                "Open **⚡ Options Hub** for live Tastytrade Bid/Ask/Mid, DXLink Greeks, IVR, "
+                "Black-Scholes theoretical checks, live P/L, and Uncovered 100-Share Lots."
             )
             option_table_rows = [
                 {

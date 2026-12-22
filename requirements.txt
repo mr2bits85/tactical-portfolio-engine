@@ -10,6 +10,8 @@ lxml>=5.0.0
 
 # Market data & timezone support
 yfinance>=0.2.40
+requests>=2.31.0
+websockets>=12.0
 tenacity>=9.0.0
 tzdata>=2024.1
 

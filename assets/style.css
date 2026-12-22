@@ -1538,12 +1538,138 @@ h1, h2, h3 {
     color: #334155;
 }
 
+/* Phase 5A: Options Hub Styles */
+.options-kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 0.65rem;
+    margin-bottom: 0.9rem;
+}
+
+.options-kpi-card {
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 0.55rem;
+    padding: 0.65rem 0.85rem;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.options-kpi-label {
+    font-size: 0.72rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: #64748b;
+    margin-bottom: 0.2rem;
+}
+
+.options-kpi-value {
+    font-size: 1.12rem;
+    font-weight: 700;
+    color: #0f172a;
+    font-variant-numeric: tabular-nums;
+}
+
+.options-kpi-sub {
+    font-size: 0.75rem;
+    color: #475569;
+    margin-top: 0.12rem;
+}
+
+.options-underlying-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    background: linear-gradient(135deg, #f8fafc 0%, #eff6ff 100%);
+    border: 1px solid #dbeafe;
+    border-radius: 0.55rem;
+    padding: 0.65rem 0.95rem;
+    margin-bottom: 0.55rem;
+}
+
+.options-underlying-title {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+}
+
+.options-underlying-sym {
+    font-size: 1.18rem;
+    font-weight: 800;
+    color: #0f172a;
+}
+
+.options-underlying-spot {
+    font-size: 0.96rem;
+    font-weight: 700;
+    color: #1e3a8a;
+    font-variant-numeric: tabular-nums;
+}
+
+.options-underlying-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    font-size: 0.82rem;
+    color: #334155;
+}
+
+.options-pill {
+    display: inline-block;
+    font-size: 0.72rem;
+    font-weight: 600;
+    border-radius: 9999px;
+    padding: 0.14rem 0.5rem;
+    white-space: nowrap;
+}
+
+.options-ivr-high {
+    background-color: #fef3c7;
+    color: #92400e;
+    border: 1px solid #fcd34d;
+}
+
+.options-ivr-mid {
+    background-color: #e0f2fe;
+    color: #075985;
+    border: 1px solid #bae6fd;
+}
+
+.options-ivr-low {
+    background-color: #f1f5f9;
+    color: #475569;
+    border: 1px solid #cbd5e1;
+}
+
+.options-dte-urgent {
+    background-color: #fee2e2;
+    color: #991b1b;
+    border: 1px solid #fecaca;
+}
+
+.options-dte-watch {
+    background-color: #fef3c7;
+    color: #92400e;
+    border: 1px solid #fde68a;
+}
+
+.options-dte-normal {
+    background-color: #dcfce7;
+    color: #166534;
+    border: 1px solid #bbf7d0;
+}
+
 @media (max-width: 900px) {
     .regime-strip,
     .zone-strip,
     .action-plan-grid,
     .recovery-check-row,
-    .wiki-glossary-row {
+    .wiki-glossary-row,
+    .options-kpi-strip {
         grid-template-columns: 1fr;
     }
 }

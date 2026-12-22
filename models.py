@@ -135,16 +135,56 @@ class OptionInstruments(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     occ_symbol: Mapped[str] = mapped_column(String(30), unique=True, nullable=False)
+    underlying_symbol: Mapped[Optional[str]] = mapped_column(String(20), nullable=True, index=True)
+    streamer_symbol: Mapped[Optional[str]] = mapped_column(String(40), nullable=True, index=True)
     shares_per_contract: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
     cash_deliverable: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    is_adjusted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default='false')
+    deliverables_json: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
     strike: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     expiration: Mapped[Optional[datetime.date]] = mapped_column(Date, nullable=True)
     option_type: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
+    metadata_fetched_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Live REST Quote Snapshot
+    bid: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    ask: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    mid: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    mark: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    close_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    last_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    prev_close: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    volume: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    open_interest: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    quote_updated_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    quote_fetched_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Last-Known-Good Fallback Protection (never overwritten by zero/empty API payloads)
+    last_good_mark: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    last_good_source: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    last_good_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Live DXLink Greeks Snapshot
     delta: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     gamma: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     theta: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     vega: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     rho: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    implied_volatility: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    greeks_fetched_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class UnderlyingOptionMetrics(Base):
+    __tablename__ = 'underlying_option_metrics'
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(20), unique=True, nullable=False, index=True)
+    iv_rank: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    iv_percentile: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    iv_index: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    iv_5d_change: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    liquidity_rating: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    liquidity_value: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    beta: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    earnings_date: Mapped[Optional[datetime.date]] = mapped_column(Date, nullable=True)
+    fetched_at: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 class TickerQuantRatings(Base):
     __tablename__ = 'ticker_quant_ratings'
